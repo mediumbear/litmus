@@ -5,6 +5,10 @@ const std = @import("std");
 const builtin = @import("builtin");
 const map = @import("map.zig");
 const output = @import("output.zig");
+const types = @import("types.zig");
+const parse = @import("parse.zig");
+const docset = @import("docset.zig");
+const quote = @import("quote.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -245,14 +249,14 @@ pub fn pagePath(arena: Allocator, target: []const u8) !?[]const u8 {
 }
 
 fn contentType(path: []const u8) []const u8 {
-    const types = [_][2][]const u8{
+    const kinds = [_][2][]const u8{
         .{ ".html", "text/html; charset=utf-8" },  .{ ".css", "text/css; charset=utf-8" },
         .{ ".js", "text/javascript; charset=utf-8" }, .{ ".mjs", "text/javascript; charset=utf-8" },
         .{ ".json", "application/json" },           .{ ".svg", "image/svg+xml" },
         .{ ".png", "image/png" },                   .{ ".jpg", "image/jpeg" },
         .{ ".gif", "image/gif" },                   .{ ".woff2", "font/woff2" },
     };
-    for (types) |entry| if (std.mem.endsWith(u8, path, entry[0])) return entry[1];
+    for (kinds) |entry| if (std.mem.endsWith(u8, path, entry[0])) return entry[1];
     return "application/octet-stream";
 }
 
@@ -386,15 +390,44 @@ fn select(state: *State, arena: Allocator, body: []const u8, log: *Io.Writer) !R
 
 const OpenRequest = struct { doc: []const u8, line: u32 };
 
-/// E6: opens the tangled file that a labeled block became, at its first line.
+/// E6: opens the tangled file that a labeled block became, at its first line, or the file a
+/// quote shows, where the quote starts.
 fn open(state: *State, arena: Allocator, body: []const u8, log: *Io.Writer) !Reply {
     const r = std.json.parseFromSliceLeaky(OpenRequest, arena, body, .{ .ignore_unknown_fields = true }) catch {
         return .{ .status = .bad_request, .body = "not a request to open a file\n" };
     };
     const text = readDoc(state, arena, r.doc) orelse return .{ .status = .not_found, .body = "no such document\n" };
+    const lines = try splitLines(arena, text);
+    if (try quoteAt(arena, r.doc, lines, r.line)) |q| {
+        const file_text = (output.readOrNull(state.io, arena, Io.Dir.cwd(), q.path) catch null) orelse return .{ .status = .not_found, .body = "the quoted file cannot be read\n" };
+        const found = (try quote.find(arena, q.lines, try splitLines(arena, file_text))) orelse return .{ .status = .not_found, .body = "the quote is stale; run litmus untangle\n" };
+        return launch(state, arena, log, q.path, found.starts[0] + 1);
+    }
     const m = readMap(state, arena) orelse return .{ .status = .not_found, .body = "no map; run litmus tangle\n" };
-    const code = codeLines(try splitLines(arena, text), r.line);
+    const code = codeLines(lines, r.line);
     const span = tangledRange(m, r.doc, code.first, code.last) orelse return .{ .status = .not_found, .body = "this block is not in the map\n" };
+    return launch(state, arena, log, span.file, span.first);
+}
+
+/// E6: the quote whose label or code is at `line` of the document, with its path from the
+/// current directory. Only a quote of the document can name the file to open, never the page.
+fn quoteAt(arena: Allocator, path: []const u8, lines: []const []const u8, line: u32) !?types.Quote {
+    const format = docset.formatOf(path) orelse return null;
+    const dir = std.fs.path.dirname(path) orelse "";
+    var diags = types.Diagnostics.init(arena);
+    const parsed = try parse.parse(arena, 0, .{ .path = path, .format = format, .lines = lines, .dir = dir }, &diags);
+    for (parsed.quotes) |q| {
+        if (line < q.line or line > q.first_line + q.lines.len) continue;
+        var found = q;
+        found.path = try docset.joinPath(arena, dir, q.written);
+        return found;
+    }
+    return null;
+}
+
+/// E6: runs the command that opens `file` at `line`.
+fn launch(state: *State, arena: Allocator, log: *Io.Writer, file: []const u8, line: u32) !Reply {
+    const span = .{ .file = file, .first = line };
     const argv = try openArgv(arena, state.open_template, builtin.os.tag, span.file, span.first);
     if (argv.len == 0) return .{ .status = .internal_server_error, .body = "LITMUS_OPEN is empty\n" };
     var child = std.process.spawn(state.io, .{ .argv = argv, .stdin = .ignore }) catch |e| {
@@ -409,6 +442,17 @@ fn open(state: *State, arena: Allocator, body: []const u8, log: *Io.Writer) !Rep
 // Tests ----------------------------------------------------------------------
 
 const t = std.testing;
+
+test "E6, Q1: a line of a quote's block names its file, from the current directory" {
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const lines = try splitLines(a, "= Guide\n\n… :quote: ../src/vm.zig\n[source,zig]\n----\nfn push() void {}\n----\n\nMore.\n");
+    try t.expectEqualStrings("src/vm.zig", (try quoteAt(a, "doc/guide.adoc", lines, 3)).?.path);
+    try t.expectEqualStrings("src/vm.zig", (try quoteAt(a, "doc/guide.adoc", lines, 6)).?.path);
+    try t.expect(try quoteAt(a, "doc/guide.adoc", lines, 9) == null);
+    try t.expect(try quoteAt(a, "doc/guide.adoc", lines, 1) == null);
+}
 
 const doc_text =
     \\= Title

@@ -45,9 +45,18 @@ If the brief is missing something, ask the user before you start.
    - Add pictures where the style asks: Mermaid diagrams in `++++` passthrough blocks
      as `<pre class="mermaid">`, and animations as small scripts.
    - Code that only illustrates goes in a block with no label. It is shown, never tangled.
+   - Code that another document owns, such as another book's, is shown with a quote:
+     `… :quote: PATH` above the block, the path relative to the document, and `…` on
+     a line of its own for each stretch left out. Never give it a `:file:` label.
    - Run `litmus check -o CODE DOCUMENT` after each chapter. It must pass.
 5. Render the document with the project's build for documents, or `asciidoctor`, and ask
    the user to read it.
+
+## On a shelf
+
+In a project with a `litmus.shelf`, the document is a book or a part of one. Add a
+new book to the shelf, as `ID DOCUMENT`, and run the commands with `-b ID`, or with no
+documents at all, which acts on every book.
 
 ## While the code moves
 
@@ -58,6 +67,7 @@ to do: usually, write prose for the blocks that grew, in the style of the brief.
 ## Never
 
 - change the code of a companion document's code directory;
-- edit `.litmus/map`;
+- edit `.litmus/map` or `.litmus/maps/`;
+- edit a quote to change code: change the file, and untangle refreshes the quote;
 - start a line of code with `…` (U+2026);
 - use `--force` unless the user asks.

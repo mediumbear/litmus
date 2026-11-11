@@ -441,7 +441,7 @@ fn shelfCommand(ctx: Context, args: []const []const u8) !u8 {
 }
 ----
 
-Watch is different. It runs sync again on every change, and it needs to know the files to watch. `syncAll` is `forBooks` for sync, gathering the files that each book watches, and the shelf itself, so that a book added to the shelf is seen (K7). When the shelf has problems, or the books do not agree, it watches the shelf and the main documents, so that the fix is seen. `syncWith` is sync for `forBooks`, which needs only the exit code.
+Watch is different. It runs sync again on every change, and it needs to know the files to watch. `syncAll` is `forBooks` for sync, gathering the files that each book watches, and the shelf itself, so that a book added to the shelf is seen (K7). When the shelf has problems, or the books do not agree, it watches the shelf and the main documents, so that the fix is seen. `syncWith` is sync for `forBooks`, which needs only the exit code. A path is watched once, even when two books name it: a file that one book tangles and another quotes would otherwise be in the list twice, and `watch.changed` would see the second copy as new on every look, so watch would never be quiet.
 
 … syncWith and syncAll :file: main.zig
 [source,zig]
@@ -473,7 +473,14 @@ fn syncAll(ctx: Context, options: Options) !SyncResult {
         try ctx.out.flush();
         try ctx.err.flush();
         worst = @max(worst, result.code);
-        try watched.appendSlice(ctx.arena, result.watched);
+        // A file one book tangles may be one another book quotes. Each path is watched
+        // once, or it would look changed on every look.
+        for (result.watched) |path| {
+            const known = for (watched.items) |w| {
+                if (std.mem.eql(u8, w, path)) break true;
+            } else false;
+            if (!known) try watched.append(ctx.arena, path);
+        }
     }
     return .{ .code = worst, .watched = watched.items };
 }

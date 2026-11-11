@@ -924,7 +924,14 @@ fn syncAll(ctx: Context, options: Options) !SyncResult {
         try ctx.out.flush();
         try ctx.err.flush();
         worst = @max(worst, result.code);
-        try watched.appendSlice(ctx.arena, result.watched);
+        // A file one book tangles may be one another book quotes. Each path is watched
+        // once, or it would look changed on every look.
+        for (result.watched) |path| {
+            const known = for (watched.items) |w| {
+                if (std.mem.eql(u8, w, path)) break true;
+            } else false;
+            if (!known) try watched.append(ctx.arena, path);
+        }
     }
     return .{ .code = worst, .watched = watched.items };
 }
@@ -1425,7 +1432,9 @@ fn setupCommand(ctx: Context, env: *const std.process.Environ.Map, args: []const
 
 fn initCommand(ctx: Context, exe: []const u8, args: []const []const u8) !u8 {
     const options = (try parseOptions(ctx, args, .{})) orelse return 2;
-    if (!try documentsOk(ctx, options.positional)) return 2;
+    // I1: in a project with a shelf, init is run without documents.
+    const has_shelf = if (Io.Dir.cwd().statFile(ctx.io, shelf.file_name, .{})) |_| true else |_| false;
+    if (!(has_shelf and options.positional.len == 0) and !try documentsOk(ctx, options.positional)) return 2;
     return init_command.run(ctx.io, ctx.arena, .{ .exe = exe, .dir = options.out_dir, .documents = options.positional }, ctx.out, ctx.err);
 }
 

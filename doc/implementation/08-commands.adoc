@@ -3657,14 +3657,16 @@ test "S1: a label with a block is the template's own" {
 
 === Init, and main
 
-`init` takes the same options as tangle, apart from `--force`. It is given the name Litmus was run as, because the paragraph it writes names that (I1).
+`init` takes the same options as tangle, apart from `--force`. It is given the name Litmus was run as, because the paragraph it writes names that (I1). In a project with a shelf it may be given no documents, since the commands it tells agents to run then act on every book.
 
 … initCommand :file: main.zig
 [source,zig]
 ----
 fn initCommand(ctx: Context, exe: []const u8, args: []const []const u8) !u8 {
     const options = (try parseOptions(ctx, args, .{})) orelse return 2;
-    if (!try documentsOk(ctx, options.positional)) return 2;
+    // I1: in a project with a shelf, init is run without documents.
+    const has_shelf = if (Io.Dir.cwd().statFile(ctx.io, shelf.file_name, .{})) |_| true else |_| false;
+    if (!(has_shelf and options.positional.len == 0) and !try documentsOk(ctx, options.positional)) return 2;
     return init_command.run(ctx.io, ctx.arena, .{ .exe = exe, .dir = options.out_dir, .documents = options.positional }, ctx.out, ctx.err);
 }
 ----
@@ -4027,7 +4029,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 ----
 
-Init needs to know how Litmus was run, since the paragraph names that (I1); the output directory; and the documents.
+Init needs to know how Litmus was run, since the paragraph names that (I1); the output directory; and the documents, which are none on a shelf.
 
 … Args :file: init.zig
 [source,zig]
@@ -4037,6 +4039,7 @@ pub const Args = struct {
     exe: []const u8,
     /// The `-o` directory, "." by default.
     dir: []const u8,
+    /// None in a project with a shelf, whose commands act on every book (K3).
     documents: []const []const u8,
 };
 ----
@@ -4069,29 +4072,31 @@ fn outputDir(dir: []const u8) ?[]const u8 {
 }
 ----
 
-The paragraph is a template with the pieces filled in. It tells agents to run `litmus guide`, to carry changes in tangled files into the documents with untangle, and to tangle and check. The command is called `litmus`, unless Litmus was run with a path (it has a slash), such as `tools/litmus`, in which case that path is used, so that the line works when Litmus is not on the `PATH`.
+The paragraph is a template with the pieces filled in. It tells agents to run `litmus guide`, to carry changes in tangled files into the documents with untangle, and to tangle and check. The command is called `litmus`, unless Litmus was run with a path (it has a slash), such as `tools/litmus`, in which case that path is used, so that the line works when Litmus is not on the `PATH`. With no documents, the paragraph is for a shelf: the commands end after their options, and the maps are the folder `.litmus/maps/` (K4). The documents are joined with a space in front, so that a command without them has no space before its closing backtick.
 
 … paragraph :file: init.zig
 [source,zig]
 ----
-/// The paragraph of I1, with its two comment lines and a `\n` at the end.
+/// The paragraph of I1, with its two comment lines and a `\n` at the end. With no documents
+/// it is for a shelf: the commands name no documents, and the maps are `.litmus/maps/` (K4).
 pub fn paragraph(arena: Allocator, args: Args) ![]const u8 {
     const exe = if (std.mem.indexOfScalar(u8, args.exe, '/') != null) args.exe else "litmus";
     const dir = outputDir(args.dir);
     const flag = if (dir) |d| try std.fmt.allocPrint(arena, " -o {s}", .{d}) else "";
     const map_dir = if (dir) |d| try std.fmt.allocPrint(arena, "{s}/", .{d}) else "";
-    const documents = try std.mem.join(arena, " ", args.documents);
+    const map_name = if (args.documents.len == 0) ".litmus/maps/" else ".litmus/map";
+    const documents = if (args.documents.len == 0) "" else try std.mem.concat(arena, u8, &.{ " ", try std.mem.join(arena, " ", args.documents) });
     return std.fmt.allocPrint(arena,
         \\{s}
         \\This project uses Litmus: some source files are tangled from documents that
         \\explain them. Run `{s} guide` before changing any file listed in
-        \\{s}.litmus/map. After editing a tangled file, carry the change into the
-        \\documents with `{s} untangle{s} {s}`, and write the prose it asks for.
-        \\Tangle with `{s} tangle{s} {s}`, and make sure
-        \\`{s} check{s} {s}` passes before finishing.
+        \\{s}{s}. After editing a tangled file, carry the change into the
+        \\documents with `{s} untangle{s}{s}`, and write the prose it asks for.
+        \\Tangle with `{s} tangle{s}{s}`, and make sure
+        \\`{s} check{s}{s}` passes before finishing.
         \\{s}
         \\
-    , .{ start_marker, exe, map_dir, exe, flag, documents, exe, flag, documents, exe, flag, documents, end_marker });
+    , .{ start_marker, exe, map_dir, map_name, exe, flag, documents, exe, flag, documents, exe, flag, documents, end_marker });
 }
 ----
 
@@ -4240,7 +4245,7 @@ pub fn run(io: Io, arena: Allocator, args: Args, out: *Io.Writer, err: *Io.Write
 
 === Tests
 
-The tests cover the paragraph (with the current directory, another directory, and a path as the command), the creation of each file, adding to a file, replacing an old paragraph, an unclosed paragraph, a `CLAUDE.md` that has the import and one that has not, and `.gitignore` entries in their spellings. Running twice is tested in the golden tests of chapter 10, since that is about the files.
+The tests cover the paragraph (with the current directory, another directory, a path as the command, and a shelf), the creation of each file, adding to a file, replacing an old paragraph, an unclosed paragraph, a `CLAUDE.md` that has the import and one that has not, and `.gitignore` entries in their spellings. Running twice is tested in the golden tests of chapter 10, since that is about the files.
 
 … tests :file: init.zig
 [source,zig]
@@ -4273,6 +4278,23 @@ test "I1: the paragraph names the directory and the documents" {
     try t.expect(std.mem.indexOf(u8, other, "documents with `tools/litmus untangle -o out doc/a.adoc doc/b.md`") != null);
     try t.expect(std.mem.indexOf(u8, other, "Tangle with `tools/litmus tangle -o out doc/a.adoc doc/b.md`") != null);
     try t.expect(std.mem.indexOf(u8, other, "`tools/litmus check -o out doc/a.adoc doc/b.md` passes") != null);
+}
+
+test "I1, K3: in a project with a shelf, the paragraph names no documents" {
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try t.expectEqualStrings(
+        \\<!-- litmus -->
+        \\This project uses Litmus: some source files are tangled from documents that
+        \\explain them. Run `litmus guide` before changing any file listed in
+        \\out/.litmus/maps/. After editing a tangled file, carry the change into the
+        \\documents with `litmus untangle -o out`, and write the prose it asks for.
+        \\Tangle with `litmus tangle -o out`, and make sure
+        \\`litmus check -o out` passes before finishing.
+        \\<!-- /litmus -->
+        \\
+    , try paragraph(a, .{ .exe = "litmus", .dir = "out", .documents = &.{} }));
 }
 
 test "I1: AGENTS.md is created, added to, and updated in place" {
@@ -4325,6 +4347,8 @@ The guide is what `litmus guide` prints. Agents read it before they change a tan
 
 It also tells agents to read the style of a document before writing its prose, that every `next:` line says what to do, where the steps for documents of existing code are, and what `litmus setup` and the review skill are for. And it says what a selection from a live page is (E5): when the user asks about "this", the selection's `Where:` line names the lines they mean.
 
+Books and quotes have a section of their own. An agent in a project with a shelf needs to know that each book has its own map, that a command with no documents acts on every book, and that a quote is never edited to change code: the file is changed, and untangle follows (Q5). Without that, an agent that finds code it wants to show would copy it into a labeled block, and C15 would stop the next tangle.
+
 The spec includes this file, so the text exists once.
 
 … :file: guide.txt
@@ -4342,6 +4366,7 @@ tangle to. AGENTS.md gives this project's commands for tangle and check.
 
 Finding your way
 - .litmus/map lists every tangled file: each line starting with "file" names one.
+  A project with a litmus.shelf has a map for each book, in .litmus/maps/.
 - `litmus where FILE:LINE` prints the document line, and the excerpt, that a line
   of a tangled file came from. It works for lines in compiler errors too.
 - A document labels each block of code with the file it lands in:
@@ -4367,8 +4392,20 @@ the style file it names. Every `next:` line that Litmus prints says what to do.
 If `litmus watch` is running in this project, it does step 2 by itself whenever a
 file is saved. Read its output: it still lists the blocks that need prose.
 
+Books and quotes
+- A litmus.shelf names the books of a project: an id and a main document on each
+  line. `litmus shelf` lists them. Each book owns its own files, and no file is
+  tangled by two books. Any command given no documents acts on every book, and
+  `-b ID` picks one.
+- A block labeled `… :quote: path` shows lines of a file that the document does
+  not tangle, such as another book's code. Never edit a quote to change the
+  code: change the file, and untangle brings the quote up to date. A line `…`
+  inside a quote stands for lines it leaves out.
+- To show code that another book owns, quote it; never copy it into a labeled
+  block. `litmus quotes DOCUMENT` lists the quotes and where each starts.
+
 Never
-- edit .litmus/map;
+- edit .litmus/map or .litmus/maps;
 - run `litmus tangle --force` or `litmus untangle --force` unless the user asks:
   they skip the protection of edits;
 - start a line of code with `…` (U+2026);
@@ -4395,7 +4432,7 @@ in the documents yet: run untangle (step 2), then check.
 
 === The skill
 
-The skill `litmus-document` is what an agent reads when a user asks for a literate document of existing code. It explains the brief, the steps from `adopt` to a rendered document, and what never to do. The stop after the outline is deliberate: the order of a document is cheap to change before the prose is written, and expensive after.
+The skill `litmus-document` is what an agent reads when a user asks for a literate document of existing code. It explains the brief, the steps from `adopt` to a rendered document, and what never to do. The stop after the outline is deliberate: the order of a document is cheap to change before the prose is written, and expensive after. It also says how to show code that another document owns, with a quote, and how a new document joins a shelf as a book.
 
 … :file: skill.md
 [source,markdown]
@@ -4447,9 +4484,18 @@ If the brief is missing something, ask the user before you start.
    - Add pictures where the style asks: Mermaid diagrams in `++++` passthrough blocks
      as `<pre class="mermaid">`, and animations as small scripts.
    - Code that only illustrates goes in a block with no label. It is shown, never tangled.
+   - Code that another document owns, such as another book's, is shown with a quote:
+     `… :quote: PATH` above the block, the path relative to the document, and `…` on
+     a line of its own for each stretch left out. Never give it a `:file:` label.
    - Run `litmus check -o CODE DOCUMENT` after each chapter. It must pass.
 5. Render the document with the project's build for documents, or `asciidoctor`, and ask
    the user to read it.
+
+## On a shelf
+
+In a project with a `litmus.shelf`, the document is a book or a part of one. Add a
+new book to the shelf, as `ID DOCUMENT`, and run the commands with `-b ID`, or with no
+documents at all, which acts on every book.
 
 ## While the code moves
 
@@ -4460,7 +4506,8 @@ to do: usually, write prose for the blocks that grew, in the style of the brief.
 ## Never
 
 - change the code of a companion document's code directory;
-- edit `.litmus/map`;
+- edit `.litmus/map` or `.litmus/maps/`;
+- edit a quote to change code: change the file, and untangle refreshes the quote;
 - start a line of code with `…` (U+2026);
 - use `--force` unless the user asks.
 ----
