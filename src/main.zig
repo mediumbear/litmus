@@ -17,6 +17,8 @@ const marks = @import("marks.zig");
 const assemble = @import("assemble.zig");
 const setup = @import("setup.zig");
 const live = @import("live.zig");
+const quote = @import("quote.zig");
+const scan = @import("scan.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -33,6 +35,7 @@ const usage =
     \\       litmus selection [-o DIR]
     \\       litmus style DOCUMENT...
     \\       litmus blocks [--changed] DOCUMENT...
+    \\       litmus quotes DOCUMENT...
     \\       litmus assemble SKELETON TEMPLATE OUTPUT
     \\       litmus setup
     \\       litmus adopt [-o DIR] [--companion] [--style FILE] [--diff FILE] DOCUMENT PATH...
@@ -166,6 +169,8 @@ const Built = struct {
     files: []const tangle.Tangled,
     /// Whether the set is a companion of the code (R1).
     companion: bool = false,
+    /// The quotes of the set (Q1), which tangle never reads.
+    quotes: []const types.Quote = &.{},
 };
 
 /// N1: the line that tells an agent what to do next.
@@ -217,7 +222,7 @@ fn buildInto(ctx: Context, documents: []const []const u8, found: ?*[]const types
     if (diags.list.items.len == 0) {
         const resolved = try resolve.resolve(ctx.arena, set.docs, set.blocks, &diags);
         if (diags.list.items.len == 0) {
-            return .{ .docs = set.docs, .files = try tangle.tangleAll(ctx.arena, resolved), .companion = set.companion };
+            return .{ .docs = set.docs, .files = try tangle.tangleAll(ctx.arena, resolved), .companion = set.companion, .quotes = set.quotes };
         }
     }
     try printDiagnostics(ctx, &diags, set.docs);
@@ -280,7 +285,82 @@ fn checkCommand(ctx: Context, args: []const []const u8) !u8 {
     defer dir.close(ctx.io);
     const differences = try compare.compare(ctx.io, ctx.arena, dir, built.docs, built.files);
     for (differences) |difference| try difference.print(ctx.err);
-    return if (differences.len > 0) 1 else 0;
+    // Q8: every quote must be fresh.
+    var quoted: Quoted = .{};
+    var stale: usize = 0;
+    for (built.quotes) |q| {
+        if (try quoted.isFresh(ctx, q)) continue;
+        try ctx.err.print("{s}:{d}: quote of {s} is stale\n", .{ built.docs[q.doc].path, q.line, q.path });
+        stale += 1;
+    }
+    return if (differences.len > 0 or stale > 0) 1 else 0;
+}
+
+/// The quoted files, read once each, from the current directory (Q1).
+const Quoted = struct {
+    files: std.StringArrayHashMapUnmanaged(?File) = .empty,
+
+    const File = struct { text: []const u8, lines: []const []const u8 };
+
+    /// The file's lines, or null if it cannot be read.
+    fn lines(self: *Quoted, ctx: Context, path: []const u8) !?[]const []const u8 {
+        if (self.files.get(path)) |known| return if (known) |file| file.lines else null;
+        const text = output.readOrNull(ctx.io, ctx.arena, Io.Dir.cwd(), path) catch null;
+        const file: ?File = if (text) |bytes| .{ .text = bytes, .lines = try scan.splitLines(ctx.arena, bytes) } else null;
+        try self.files.put(ctx.arena, path, file);
+        return if (file) |f| f.lines else null;
+    }
+
+    /// Every quoted file that could be read, for the check after untangle's edits.
+    fn texts(self: *Quoted, ctx: Context) ![]const untangle.FileText {
+        var list: std.ArrayList(untangle.FileText) = .empty;
+        for (self.files.keys(), self.files.values()) |path, file| {
+            if (file) |f| try list.append(ctx.arena, .{ .path = path, .text = f.text });
+        }
+        return list.items;
+    }
+
+    fn find(self: *Quoted, ctx: Context, q: types.Quote) !?quote.Found {
+        const file = (try self.lines(ctx, q.path)) orelse return null;
+        return quote.find(ctx.arena, q.lines, file);
+    }
+
+    fn isFresh(self: *Quoted, ctx: Context, q: types.Quote) !bool {
+        return (try self.find(ctx, q)) != null;
+    }
+};
+
+/// Q5, Q6: what untangle does to the quotes. A problem means nothing is written.
+const QuotePlan = struct {
+    edits: std.ArrayList(untangle.Edit) = .empty,
+    refreshed: std.ArrayList(types.Quote) = .empty,
+    problems: std.ArrayList(struct { quote: types.Quote, message: []const u8 }) = .empty,
+};
+
+fn planQuotes(ctx: Context, quoted: *Quoted, quotes: []const types.Quote) !QuotePlan {
+    var plan: QuotePlan = .{};
+    for (quotes) |q| {
+        const file = (try quoted.lines(ctx, q.path)) orelse {
+            try plan.problems.append(ctx.arena, .{ .quote = q, .message = "the file does not exist" });
+            continue;
+        };
+        switch (try quote.refresh(ctx.arena, q.lines, file)) {
+            .fresh => {},
+            .refreshed => |new| {
+                try plan.edits.appendSlice(ctx.arena, try quote.edits(ctx.arena, q, new));
+                try plan.refreshed.append(ctx.arena, q);
+            },
+            .problem => |message| try plan.problems.append(ctx.arena, .{ .quote = q, .message = message }),
+        }
+    }
+    return plan;
+}
+
+/// Whether any quote of the set is stale, so that sync has quotes to refresh (Q5).
+fn quotesStale(ctx: Context, quotes: []const types.Quote) !bool {
+    var quoted: Quoted = .{};
+    for (quotes) |q| if (!try quoted.isFresh(ctx, q)) return true;
+    return false;
 }
 
 fn whereCommand(ctx: Context, args: []const []const u8) !u8 {
@@ -366,7 +446,8 @@ fn untangleCommand(ctx: Context, args: []const []const u8) !u8 {
         return 1;
     } else null;
     if (!options.force) {
-        if (previous == null) {
+        // A set that tangles no file, such as one that only quotes, needs no map.
+        if (previous == null and built.files.len > 0) {
             try ctx.err.print("there is no map ({s}), so it is not known whether the documents or the files changed; run litmus tangle, or untangle with --force\n", .{output.map_path});
             try next(ctx, "run litmus tangle, or litmus untangle --force if the documents did not change", .{});
             return 1;
@@ -414,7 +495,17 @@ fn untangleCommand(ctx: Context, args: []const []const u8) !u8 {
         try next(ctx, "add the files above to a document by hand, or with litmus adopt, if they should have one", .{});
         return 1;
     }
-    if (plan.edits.items.len == 0) {
+    // Q5, Q6: the quotes follow their files, whether or not the tangled files changed.
+    var quoted: Quoted = .{};
+    const quotes = try planQuotes(ctx, &quoted, built.quotes);
+    for (quotes.problems.items) |p| {
+        try ctx.err.print("{s}:{d}: quote of {s}: {s}\n", .{ built.docs[p.quote.doc].path, p.quote.line, p.quote.path, p.message });
+    }
+    if (quotes.problems.items.len > 0) {
+        try next(ctx, "choose the lines of each quote above again, from its file, and put them in the quote by hand; then run untangle again; nothing was written", .{});
+        return 1;
+    }
+    if (plan.edits.items.len == 0 and quotes.edits.items.len == 0) {
         try ctx.out.writeAll("nothing to untangle\n");
         if (try refreshMap(ctx, built, map_dir, map_text)) try ctx.out.writeAll("updated the map\n");
         try next(ctx, "nothing", .{});
@@ -422,7 +513,17 @@ fn untangleCommand(ctx: Context, args: []const []const u8) !u8 {
     }
 
     // U9: only edits that tangle back to the files are written.
-    const edited = try untangle.applyEdits(ctx.arena, built.docs, plan.edits.items);
+    const all_edits = try std.mem.concat(ctx.arena, untangle.Edit, &.{ plan.edits.items, quotes.edits.items });
+    const edited = try untangle.applyEdits(ctx.arena, built.docs, all_edits);
+    // Q6: the quotes must read back as they were written. This comes first, since a quoted
+    // line that ends its block breaks the whole document.
+    if (quotes.edits.items.len > 0) {
+        if (try quote.verify(ctx.arena, edited, options.positional, try quoted.texts(ctx))) |message| {
+            try ctx.err.print("Q6: {s}; no document was written\n", .{message});
+            try next(ctx, "a line of a quoted file probably reads as the end of its quote's block; give that quote a longer delimiter, then run untangle again", .{});
+            return 1;
+        }
+    }
     if (try untangle.verify(ctx.arena, edited, options.positional, on_disk.items)) |message| {
         try ctx.err.print("U9: {s}; no document was written\n", .{message});
         try next(ctx, "look at the line above: a changed line probably reads as a block delimiter or an excerpt command; change it in the tangled file and run untangle again", .{});
@@ -451,10 +552,14 @@ fn untangleCommand(ctx: Context, args: []const []const u8) !u8 {
     }
 
     // The report: what was done, and what is left for the writer.
-    const sorted = try untangle.sortedEdits(ctx.arena, plan.edits.items);
-    try ctx.out.print("changed {d} {s}, removed {d} {s}, added {d} {s}, in {d} {s}\n", .{
-        plan.changed, lines(plan.changed), plan.removed, lines(plan.removed), plan.added, lines(plan.added), touched, if (touched == 1) "document" else "documents",
-    });
+    const sorted = try untangle.sortedEdits(ctx.arena, all_edits);
+    if (plan.edits.items.len > 0) {
+        try ctx.out.print("changed {d} {s}, removed {d} {s}, added {d} {s}, in {d} {s}\n", .{
+            plan.changed, lines(plan.changed), plan.removed, lines(plan.removed), plan.added, lines(plan.added), touched, if (touched == 1) "document" else "documents",
+        });
+    }
+    const refreshed = quotes.refreshed.items.len;
+    if (refreshed > 0) try ctx.out.print("refreshed {d} {s}\n", .{ refreshed, if (refreshed == 1) "quote" else "quotes" });
     for (plan.growth.items) |g| {
         const label = g.block.label;
         try ctx.out.print("needs prose: {s}:{d} ({s} of {s}) grew by {d} {s}\n", .{
@@ -476,16 +581,28 @@ fn untangleCommand(ctx: Context, args: []const []const u8) !u8 {
             .block_end => try ctx.out.print("placed at a boundary: {s}:{d} went to the end of the block at {s}:{d}\n", .{ p.file, p.line, doc, untangle.shifted(sorted, p.doc, p.block.label.line) }),
         }
     }
+    // Q7: the prose around a changed quote may no longer be true.
+    for (quotes.refreshed.items) |q| {
+        try ctx.out.print("needs prose: {s}:{d} (quote of {s}) changed\n", .{ built.docs[q.doc].path, untangle.shifted(sorted, q.doc, q.line), q.path });
+    }
     // N1: the prose is the writer's work, in the style of the document it goes in.
-    const grown = plan.growth.items.len;
+    const grown = plan.growth.items.len + refreshed;
+    const first_doc = if (plan.growth.items.len > 0) plan.growth.items[0].block.label.doc else if (refreshed > 0) quotes.refreshed.items[0].doc else 0;
     if (grown == 0) {
         try next(ctx, "run litmus check", .{});
-    } else if (built.docs[plan.growth.items[0].block.label.doc].style) |style| {
-        try next(ctx, "write prose for the {d} {s} listed above, following the style in {s}, then run litmus check", .{ grown, if (grown == 1) "block" else "blocks", style });
+    } else if (built.docs[first_doc].style) |style| {
+        try next(ctx, "write prose for the {d} {s} listed above, following the style in {s}, then run litmus check", .{ grown, needsProse(plan.growth.items.len, refreshed), style });
     } else {
-        try next(ctx, "write prose for the {d} {s} listed above, then run litmus check", .{ grown, if (grown == 1) "block" else "blocks" });
+        try next(ctx, "write prose for the {d} {s} listed above, then run litmus check", .{ grown, needsProse(plan.growth.items.len, refreshed) });
     }
     return 0;
+}
+
+/// What the `needs prose` lines name: blocks, quotes, or both.
+fn needsProse(blocks: usize, quotes: usize) []const u8 {
+    if (quotes == 0) return if (blocks == 1) "block" else "blocks";
+    if (blocks == 0) return if (quotes == 1) "quote" else "quotes";
+    return "blocks and quotes";
 }
 
 const SyncResult = struct {
@@ -498,9 +615,9 @@ const SyncResult = struct {
 fn syncOnce(ctx: Context, options: Options, args: []const []const u8) !SyncResult {
     var found: []const types.Document = &.{};
     const built = (try buildInto(ctx, options.positional, &found)) orelse {
-        return .{ .code = 1, .watched = try watchedPaths(ctx, options, found, &.{}) };
+        return .{ .code = 1, .watched = try watchedPaths(ctx, options, found, &.{}, &.{}) };
     };
-    const watched = try watchedPaths(ctx, options, built.docs, built.files);
+    const watched = try watchedPaths(ctx, options, built.docs, built.files, built.quotes);
 
     var dir = Io.Dir.cwd().openDir(ctx.io, options.out_dir, .{}) catch |e| {
         try ctx.err.print("{s}: {s}\n", .{ options.out_dir, @errorName(e) });
@@ -524,6 +641,11 @@ fn syncOnce(ctx: Context, options: Options, args: []const []const u8) !SyncResul
     }
     switch (sync.direction(states)) {
         .in_sync => {
+            // Q5: the files are in sync, and the quotes may still have to follow theirs.
+            if (try quotesStale(ctx, built.quotes)) {
+                try ctx.out.writeAll("in sync, and quotes are stale: untangling\n");
+                return .{ .code = try untangleCommand(ctx, args), .watched = watched };
+            }
             try ctx.out.writeAll("in sync\n");
             if (try refreshMap(ctx, built, map_dir, map_text)) try ctx.out.writeAll("updated the map\n");
             try next(ctx, "nothing", .{});
@@ -544,6 +666,11 @@ fn syncOnce(ctx: Context, options: Options, args: []const []const u8) !SyncResul
             }
             try ctx.out.writeAll("the documents changed: tangling\n");
             const code = try tangleCommand(ctx, args);
+            // Q5: then the quotes, which tangle never reads.
+            if (code == 0 and try quotesStale(ctx, built.quotes)) {
+                try ctx.out.writeAll("quotes are stale: untangling\n");
+                return .{ .code = try untangleCommand(ctx, args), .watched = watched };
+            }
             if (code == 0) try next(ctx, "nothing; the files follow the documents", .{});
             return .{ .code = code, .watched = watched };
         },
@@ -737,13 +864,20 @@ fn selectionCommand(ctx: Context, args: []const []const u8) !u8 {
     return 0;
 }
 
-/// W2: the documents of the set and the tangled files, as paths from the current directory.
-fn watchedPaths(ctx: Context, options: Options, docs: []const types.Document, files: []const tangle.Tangled) ![]const []const u8 {
+/// W2: the documents of the set, the tangled files and the quoted files, as paths from the
+/// current directory.
+fn watchedPaths(ctx: Context, options: Options, docs: []const types.Document, files: []const tangle.Tangled, quotes: []const types.Quote) ![]const []const u8 {
     var paths: std.ArrayList([]const u8) = .empty;
     for (docs) |doc| try paths.append(ctx.arena, doc.path);
     for (files) |file| {
         const path = if (std.mem.eql(u8, options.out_dir, ".")) file.path else try std.fs.path.join(ctx.arena, &.{ options.out_dir, file.path });
         try paths.append(ctx.arena, path);
+    }
+    for (quotes) |q| {
+        const known = for (paths.items) |path| {
+            if (std.mem.eql(u8, path, q.path)) break true;
+        } else false;
+        if (!known) try paths.append(ctx.arena, q.path);
     }
     return paths.items;
 }
@@ -920,7 +1054,17 @@ fn blocksCommand(ctx: Context, args: []const []const u8) !u8 {
         try printDiagnostics(ctx, &diags, set.docs);
         return 1;
     }
-    for (set.blocks) |block| {
+    for (set.listed) |item| {
+        const block = switch (item) {
+            .block => |b| set.blocks[b],
+            .quote => |q| {
+                // B1: a quote, under its path from the current directory.
+                if (options.changed) continue;
+                const quoted = set.quotes[q];
+                try ctx.out.print("{s}:{d}  {s}  (quote)  {d} {s}\n", .{ set.docs[quoted.doc].path, quoted.line, quoted.path, quoted.lines.len, if (quoted.lines.len == 1) "line" else "lines" });
+                continue;
+            },
+        };
         const doc = set.docs[block.label.doc];
         const m = marks.blockMarks(doc, block);
         if (options.changed and m.changed == null and m.removed == null) continue;
@@ -928,6 +1072,29 @@ fn blocksCommand(ctx: Context, args: []const []const u8) !u8 {
         if (m.changed) |c| try ctx.out.print("  changed {s}", .{c});
         if (m.removed) |r| try ctx.out.print("  removed {s}", .{r});
         try ctx.out.writeAll("\n");
+    }
+    return 0;
+}
+
+/// Q9: each quote, where it starts in its file, and whether it is fresh.
+fn quotesCommand(ctx: Context, args: []const []const u8) !u8 {
+    const options = (try parseOptions(ctx, args, .{})) orelse return 2;
+    if (!try documentsOk(ctx, options.positional)) return 2;
+    var diags = types.Diagnostics.init(ctx.arena);
+    var fs: DiskFs = .{ .io = ctx.io };
+    const set = try docset.load(ctx.arena, &fs, options.positional, &diags);
+    if (diags.list.items.len > 0) {
+        try printDiagnostics(ctx, &diags, set.docs);
+        return 1;
+    }
+    var quoted: Quoted = .{};
+    for (set.quotes) |q| {
+        const doc = set.docs[q.doc].path;
+        if (try quoted.find(ctx, q)) |found| {
+            try ctx.out.print("{s}:{d}  {s}:{d}  fresh\n", .{ doc, q.line, q.path, found.starts[0] + 1 });
+        } else {
+            try ctx.out.print("{s}:{d}  {s}:-  stale\n", .{ doc, q.line, q.path });
+        }
     }
     return 0;
 }
@@ -1054,6 +1221,7 @@ pub fn main(init: std.process.Init) !u8 {
         if (std.mem.eql(u8, command, "selection")) break :run selectionCommand(ctx, rest);
         if (std.mem.eql(u8, command, "adopt")) break :run adoptCommand(ctx, rest);
         if (std.mem.eql(u8, command, "blocks")) break :run blocksCommand(ctx, rest);
+        if (std.mem.eql(u8, command, "quotes")) break :run quotesCommand(ctx, rest);
         if (std.mem.eql(u8, command, "assemble")) break :run assembleCommand(ctx, rest);
         if (std.mem.eql(u8, command, "setup")) break :run setupCommand(ctx, init.environ_map, rest);
         if (std.mem.eql(u8, command, "guide")) {

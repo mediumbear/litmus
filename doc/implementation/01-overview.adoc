@@ -57,6 +57,8 @@ The file starts with a note on what it holds, and imports the standard library.
 
 … Label
 
+… Quote
+
 … Command
 
 … Block
@@ -123,6 +125,27 @@ pub const Label = struct {
     /// The full path, with the document's `:litmus-dir:` in front (L8).
     file: []const u8,
     executable: bool,
+};
+----
+
+A `Quote` is a block labeled `… :quote: path` (Q1). It shows lines of a file that the documents do not tangle, so it is kept apart from the labeled blocks, which tangle reads. Its path is kept twice: as the label writes it, relative to the document, and from the current directory, where the file is read. Its lines include its elisions (Q3). Chapter 12 is about quotes.
+
+… Quote :file: types.zig
+[source,zig]
+----
+/// A quote (Q1): a block that shows lines of a file the documents do not tangle. Tangle
+/// never reads it, and untangle keeps it up to date with the file.
+pub const Quote = struct {
+    doc: u32,
+    /// The line of its label.
+    line: u32,
+    /// The path as the label writes it, relative to the document.
+    written: []const u8,
+    /// The path from the current directory.
+    path: []const u8,
+    /// The document line of its first line of code.
+    first_line: u32,
+    lines: []const []const u8,
 };
 ----
 

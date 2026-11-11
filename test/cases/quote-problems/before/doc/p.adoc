@@ -1,0 +1,29 @@
+= Problems
+
+A function that was rewritten:
+
+… :quote: ../src/a.zig
+----
+fn a() void {
+    alpha();
+    beta();
+}
+----
+
+A file that is gone:
+
+… :quote: ../src/gone.zig
+----
+x
+----
+
+A line that would read as an elision:
+
+… :quote: ../src/a.zig
+----
+fn c() void {
+    one();
+    two();
+    three();
+}
+----

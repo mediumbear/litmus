@@ -163,7 +163,7 @@ b.step("self", "Tangle the book, build Litmus from the result, and tangle again"
 }
 ----
 
-`src/tests.zig` is the root of the unit tests. A Zig test only runs if its file is reached, so this file reaches all of them.
+`src/tests.zig` is the root of the unit tests. A Zig test only runs if its file is reached, so this file reaches all of them. A new source file, such as `quote.zig`, is added to the list here, or its tests never run.
 
 … :file: src/tests.zig
 [source,zig]
@@ -195,6 +195,7 @@ test {
     _ = @import("assemble.zig");
     _ = @import("setup.zig");
     _ = @import("live.zig");
+    _ = @import("quote.zig");
 }
 ----
 

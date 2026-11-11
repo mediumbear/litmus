@@ -1,0 +1,1 @@
+litmus tangle doc/g.adoc && litmus quotes doc/g.adoc && litmus blocks doc/g.adoc && litmus sync doc/g.adoc && litmus quotes doc/g.adoc && litmus sync doc/g.adoc && litmus check doc/g.adoc

@@ -1,0 +1,39 @@
+= A Guide
+
+An entity comes from the world:
+
+… :quote: ../engine/world.zig
+[source,zig]
+----
+pub fn spawn(self: *World, kind: Kind) !Entity {
+    … the entity is made
+    return .{ .id = id };
+}
+----
+
+It goes back the same way, and its id is reused:
+
+… :quote: ../engine/world.zig
+[source,zig]
+----
+    pub fn despawn(self: *World, e: Entity) void {
+        self.ids.free(e.id);
+    }
+----
+
+A quote changed by hand is put back:
+
+… :quote: ../engine/world.zig
+[source,zig]
+----
+const std = @import("standard");
+
+pub const World = struct {
+----
+
+A fresh quote is left alone:
+
+… :quote: ../engine/world.zig
+----
+ids: Ids,
+----

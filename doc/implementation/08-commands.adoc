@@ -76,11 +76,19 @@ Installs the review skill, the weave and the widget kit for the user.
 
 … checkCommand
 
+… Quoted
+
+… planQuotes
+
+… quotesStale
+
 … whereCommand
 
 … lines
 
 … untangleCommand
+
+… needsProse
 
 … syncOnce
 
@@ -106,6 +114,8 @@ Installs the review skill, the weave and the widget kit for the user.
 
 … blocksCommand
 
+… quotesCommand
+
 … assembleCommand
 
 … assembleWith
@@ -117,7 +127,7 @@ Installs the review skill, the weave and the widget kit for the user.
 … main
 ----
 
-The file imports every stage, since it is where they meet. Untangle, sync, watch, adopt, the marks of a diff, assemble and setup come last, and then the server of live pages (chapter 11).
+The file imports every stage, since it is where they meet. Untangle, sync, watch, adopt, the marks of a diff, assemble and setup come last, and then the server of live pages (chapter 11), and quotes (chapter 12) with the scanner, which splits their files into lines.
 
 … header :file: main.zig
 [source,zig]
@@ -141,12 +151,14 @@ const marks = @import("marks.zig");
 const assemble = @import("assemble.zig");
 const setup = @import("setup.zig");
 const live = @import("live.zig");
+const quote = @import("quote.zig");
+const scan = @import("scan.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 ----
 
-The usage text is printed for any wrong command line, and lists the commands, and the guide is embedded in the program with `@embedFile`, so that `litmus guide` always matches the version of Litmus in use.
+The usage text is printed for any wrong command line, and lists the commands, `quotes` (Q9) among them, and the guide is embedded in the program with `@embedFile`, so that `litmus guide` always matches the version of Litmus in use.
 
 … usage :file: main.zig
 [source,zig]
@@ -163,6 +175,7 @@ const usage =
     \\       litmus selection [-o DIR]
     \\       litmus style DOCUMENT...
     \\       litmus blocks [--changed] DOCUMENT...
+    \\       litmus quotes DOCUMENT...
     \\       litmus assemble SKELETON TEMPLATE OUTPUT
     \\       litmus setup
     \\       litmus adopt [-o DIR] [--companion] [--style FILE] [--diff FILE] DOCUMENT PATH...
@@ -310,7 +323,7 @@ const DiskFs = struct {
 };
 ----
 
-`build` is shared by tangle, check and the commands built on them, and its result also says whether the set is a companion of its code (R1): load, resolve, tangle. `buildInto` also gives back the documents that were found, even when there are errors, which watch needs in order to know what to watch (W2). If any stage reports a problem, the diagnostics are sorted, printed, and `null` is returned. When the loading stage has found problems, the checks of the whole set are not run, because they would be answers about a set that was read wrongly: a label that failed to parse would make its excerpt unused, and so on.
+`build` is shared by tangle, check and the commands built on them, and its result also says whether the set is a companion of its code (R1), and holds the set's quotes, which tangle does not read but check, untangle and sync do (Q2): load, resolve, tangle. `buildInto` also gives back the documents that were found, even when there are errors, which watch needs in order to know what to watch (W2). If any stage reports a problem, the diagnostics are sorted, printed, and `null` is returned. When the loading stage has found problems, the checks of the whole set are not run, because they would be answers about a set that was read wrongly: a label that failed to parse would make its excerpt unused, and so on.
 
 … Built :file: main.zig
 [source,zig]
@@ -320,6 +333,8 @@ const Built = struct {
     files: []const tangle.Tangled,
     /// Whether the set is a companion of the code (R1).
     companion: bool = false,
+    /// The quotes of the set (Q1), which tangle never reads.
+    quotes: []const types.Quote = &.{},
 };
 ----
 
@@ -389,7 +404,7 @@ fn buildInto(ctx: Context, documents: []const []const u8, found: ?*[]const types
     if (diags.list.items.len == 0) {
         const resolved = try resolve.resolve(ctx.arena, set.docs, set.blocks, &diags);
         if (diags.list.items.len == 0) {
-            return .{ .docs = set.docs, .files = try tangle.tangleAll(ctx.arena, resolved), .companion = set.companion };
+            return .{ .docs = set.docs, .files = try tangle.tangleAll(ctx.arena, resolved), .companion = set.companion, .quotes = set.quotes };
         }
     }
     try printDiagnostics(ctx, &diags, set.docs);
@@ -471,7 +486,7 @@ for (outcome.written) |path| try ctx.out.print("wrote {s}\n", .{path});
 for (outcome.orphans) |path| try ctx.err.print("{s}: no longer tangled (T5); left in place\n", .{path});
 ----
 
-`check` builds the same set, and does not write anything. It compares each file with the one on disk, and prints each difference. It exits with 1 if there is any.
+`check` builds the same set, and does not write anything. It compares each file with the one on disk, and prints each difference. Then it looks for every quote in its file, and reports each one that is stale (Q8). It exits with 1 if there is any difference or stale quote. The quoted files are read by `Quoted`, in chapter 12.
 
 … checkCommand :file: main.zig
 [source,zig]
@@ -488,7 +503,15 @@ fn checkCommand(ctx: Context, args: []const []const u8) !u8 {
     defer dir.close(ctx.io);
     const differences = try compare.compare(ctx.io, ctx.arena, dir, built.docs, built.files);
     for (differences) |difference| try difference.print(ctx.err);
-    return if (differences.len > 0) 1 else 0;
+    // Q8: every quote must be fresh.
+    var quoted: Quoted = .{};
+    var stale: usize = 0;
+    for (built.quotes) |q| {
+        if (try quoted.isFresh(ctx, q)) continue;
+        try ctx.err.print("{s}:{d}: quote of {s} is stale\n", .{ built.docs[q.doc].path, q.line, q.path });
+        stale += 1;
+    }
+    return if (differences.len > 0 or stale > 0) 1 else 0;
 }
 ----
 
@@ -621,14 +644,19 @@ fn untangleCommand(ctx: Context, args: []const []const u8) !u8 {
     … untangle, update the map
 
     … untangle, the report
+    // Q7: the prose around a changed quote may no longer be true.
+    for (quotes.refreshed.items) |q| {
+        try ctx.out.print("needs prose: {s}:{d} (quote of {s}) changed\n", .{ built.docs[q.doc].path, untangle.shifted(sorted, q.doc, q.line), q.path });
+    }
     // N1: the prose is the writer's work, in the style of the document it goes in.
-    const grown = plan.growth.items.len;
+    const grown = plan.growth.items.len + refreshed;
+    const first_doc = if (plan.growth.items.len > 0) plan.growth.items[0].block.label.doc else if (refreshed > 0) quotes.refreshed.items[0].doc else 0;
     if (grown == 0) {
         try next(ctx, "run litmus check", .{});
-    } else if (built.docs[plan.growth.items[0].block.label.doc].style) |style| {
-        try next(ctx, "write prose for the {d} {s} listed above, following the style in {s}, then run litmus check", .{ grown, if (grown == 1) "block" else "blocks", style });
+    } else if (built.docs[first_doc].style) |style| {
+        try next(ctx, "write prose for the {d} {s} listed above, following the style in {s}, then run litmus check", .{ grown, needsProse(plan.growth.items.len, refreshed), style });
     } else {
-        try next(ctx, "write prose for the {d} {s} listed above, then run litmus check", .{ grown, if (grown == 1) "block" else "blocks" });
+        try next(ctx, "write prose for the {d} {s} listed above, then run litmus check", .{ grown, needsProse(plan.growth.items.len, refreshed) });
     }
     return 0;
 }
@@ -636,7 +664,7 @@ fn untangleCommand(ctx: Context, args: []const []const u8) !u8 {
 
 The map is read from where the set keeps it: under the output directory, or beside the first document of a companion (R2).
 
-Untangle's base is the documents tangled in memory (U1). That is right only if the documents' code is what tangle last wrote. If it is not, the documents changed too, and the differences between the files and the base would partly be the documents' own edits, which untangle would take back. So the tangled text of every file is compared with the hash in the map, and any difference stops the command (U1, U7). Without a map nothing can be known, and that stops it too. `--force` skips this, for the writer who knows the documents did not change.
+Untangle's base is the documents tangled in memory (U1). That is right only if the documents' code is what tangle last wrote. If it is not, the documents changed too, and the differences between the files and the base would partly be the documents' own edits, which untangle would take back. So the tangled text of every file is compared with the hash in the map, and any difference stops the command (U1, U7). Without a map nothing can be known, and that stops it too, unless the set tangles no file at all, as a document that only quotes does. `--force` skips this, for the writer who knows the documents did not change.
 
 … untangle, the documents must be unchanged :file: main.zig
 [source,zig]
@@ -649,7 +677,8 @@ const previous: ?map.Map = if (map_text) |text| map.read(ctx.arena, text) catch 
     return 1;
 } else null;
 if (!options.force) {
-    if (previous == null) {
+    // A set that tangles no file, such as one that only quotes, needs no map.
+    if (previous == null and built.files.len > 0) {
         try ctx.err.print("there is no map ({s}), so it is not known whether the documents or the files changed; run litmus tangle, or untangle with --force\n", .{output.map_path});
         try next(ctx, "run litmus tangle, or litmus untangle --force if the documents did not change", .{});
         return 1;
@@ -670,7 +699,7 @@ if (!options.force) {
 }
 ----
 
-Then each tangled file is read, and the ones that differ from the base are planned (U2 to U6). If there is nothing to carry over, the map is still brought up to date, since the documents may have moved (R2). A file that is missing is reported and left alone (U3). The files named with `-f` that the map does not list are reported (U8). Anything the plan could not place is printed, in the form `file:line: message`, and stops the command with nothing written (U5).
+Then each tangled file is read, and the ones that differ from the base are planned (U2 to U6). If there is nothing to carry over, the map is still brought up to date, since the documents may have moved (R2). A file that is missing is reported and left alone (U3). The files named with `-f` that the map does not list are reported (U8). Anything the plan could not place is printed, in the form `file:line: message`, and stops the command with nothing written (U5). Then the quotes are planned, whether or not a tangled file changed, since the files they quote are not the files the documents tangle (Q5). A quote that cannot be refreshed stops the command the same way (Q6). Only when neither the files nor the quotes have anything to carry over is there nothing to untangle.
 
 … untangle, plan the edits :file: main.zig
 [source,zig]
@@ -703,7 +732,17 @@ if (unknown) {
     try next(ctx, "add the files above to a document by hand, or with litmus adopt, if they should have one", .{});
     return 1;
 }
-if (plan.edits.items.len == 0) {
+// Q5, Q6: the quotes follow their files, whether or not the tangled files changed.
+var quoted: Quoted = .{};
+const quotes = try planQuotes(ctx, &quoted, built.quotes);
+for (quotes.problems.items) |p| {
+    try ctx.err.print("{s}:{d}: quote of {s}: {s}\n", .{ built.docs[p.quote.doc].path, p.quote.line, p.quote.path, p.message });
+}
+if (quotes.problems.items.len > 0) {
+    try next(ctx, "choose the lines of each quote above again, from its file, and put them in the quote by hand; then run untangle again; nothing was written", .{});
+    return 1;
+}
+if (plan.edits.items.len == 0 and quotes.edits.items.len == 0) {
     try ctx.out.writeAll("nothing to untangle\n");
     if (try refreshMap(ctx, built, map_dir, map_text)) try ctx.out.writeAll("updated the map\n");
     try next(ctx, "nothing", .{});
@@ -711,13 +750,23 @@ if (plan.edits.items.len == 0) {
 }
 ----
 
-If the plan holds, the edits are applied to the documents in memory, and the result is checked: it must tangle to exactly the files on disk (U9). Only then are the documents written, each whole and atomically, as tangled files are.
+If the plan holds, the edits of the blocks and of the quotes are applied to the documents in memory together, and the result is checked twice. When quotes changed, the edited documents must hold every quote fresh (Q6). This check comes first, because a quoted line that ends its block breaks the whole document, and its message says so. Then the documents must tangle to exactly the files on disk (U9). Only then are the documents written, each whole and atomically, as tangled files are.
 
 … untangle, write the documents :file: main.zig
 [source,zig]
 ----
 // U9: only edits that tangle back to the files are written.
-const edited = try untangle.applyEdits(ctx.arena, built.docs, plan.edits.items);
+const all_edits = try std.mem.concat(ctx.arena, untangle.Edit, &.{ plan.edits.items, quotes.edits.items });
+const edited = try untangle.applyEdits(ctx.arena, built.docs, all_edits);
+// Q6: the quotes must read back as they were written. This comes first, since a quoted
+// line that ends its block breaks the whole document.
+if (quotes.edits.items.len > 0) {
+    if (try quote.verify(ctx.arena, edited, options.positional, try quoted.texts(ctx))) |message| {
+        try ctx.err.print("Q6: {s}; no document was written\n", .{message});
+        try next(ctx, "a line of a quoted file probably reads as the end of its quote's block; give that quote a longer delimiter, then run untangle again", .{});
+        return 1;
+    }
+}
 if (try untangle.verify(ctx.arena, edited, options.positional, on_disk.items)) |message| {
     try ctx.err.print("U9: {s}; no document was written\n", .{message});
     try next(ctx, "look at the line above: a changed line probably reads as a block delimiter or an excerpt command; change it in the tangled file and run untangle again", .{});
@@ -752,16 +801,20 @@ if (built.companion) {
 }
 ----
 
-The report is for the writer. It says how many lines were changed, removed and added, and then what is left to do. For each block that grew, _needs prose_ gives its place in the new document (U6). For each line that could have gone to more than one place, a line says where it went (U4). The line numbers are those after the edits, found by `shifted` from chapter 9. Last comes the `next:` line (N1): write the prose for the blocks that grew, in the style of their document if it names one, then check. Every way out of untangle ends with such a line, so an agent always knows what to do.
+The report is for the writer. It says how many lines were changed, removed and added, if any were, and how many quotes were refreshed, and then what is left to do. For each block that grew, _needs prose_ gives its place in the new document (U6). For each line that could have gone to more than one place, a line says where it went (U4). Every refreshed quote needs prose too, whether it grew or not, since the prose around it may no longer be true (Q7). The line numbers are those after the edits, found by `shifted` from chapter 9. Last comes the `next:` line (N1): write the prose for the blocks that grew, in the style of their document if it names one, then check. Every way out of untangle ends with such a line, so an agent always knows what to do.
 
 … untangle, the report :file: main.zig
 [source,zig]
 ----
 // The report: what was done, and what is left for the writer.
-const sorted = try untangle.sortedEdits(ctx.arena, plan.edits.items);
-try ctx.out.print("changed {d} {s}, removed {d} {s}, added {d} {s}, in {d} {s}\n", .{
-    plan.changed, lines(plan.changed), plan.removed, lines(plan.removed), plan.added, lines(plan.added), touched, if (touched == 1) "document" else "documents",
-});
+const sorted = try untangle.sortedEdits(ctx.arena, all_edits);
+if (plan.edits.items.len > 0) {
+    try ctx.out.print("changed {d} {s}, removed {d} {s}, added {d} {s}, in {d} {s}\n", .{
+        plan.changed, lines(plan.changed), plan.removed, lines(plan.removed), plan.added, lines(plan.added), touched, if (touched == 1) "document" else "documents",
+    });
+}
+const refreshed = quotes.refreshed.items.len;
+if (refreshed > 0) try ctx.out.print("refreshed {d} {s}\n", .{ refreshed, if (refreshed == 1) "quote" else "quotes" });
 for (plan.growth.items) |g| {
     const label = g.block.label;
     try ctx.out.print("needs prose: {s}:{d} ({s} of {s}) grew by {d} {s}\n", .{
@@ -785,7 +838,7 @@ for (plan.placements.items) |p| {
 }
 ----
 
-`syncOnce` is one run of sync. It reads the map from where the set keeps it (R2), brings it up to date when everything is in sync, and a companion whose code changed in the document is not tangled: it says so, shows the differences, and says to undo them or to take the code's version (R5). It decides which way to go, as the spec's U7 says, and then runs `untangle` or `tangle` itself, with the same arguments. The decision is made by `sync.zig`, which compares hashes. This function gathers them. It gives back an exit code and the list of files that a watcher has to look at: the documents of the set, and the tangled files (W2).
+`syncOnce` is one run of sync. It reads the map from where the set keeps it (R2), brings it up to date when everything is in sync, and a companion whose code changed in the document is not tangled: it says so, shows the differences, and says to undo them or to take the code's version (R5). It decides which way to go, as the spec's U7 says, and then runs `untangle` or `tangle` itself, with the same arguments. The decision is made by `sync.zig`, which compares hashes. This function gathers them. Quotes come after: when the files are in sync, or once tangle has written them, a stale quote is refreshed by running untangle, which then has nothing but quotes to do (Q5). It gives back an exit code and the list of files that a watcher has to look at: the documents of the set, the tangled files, and the quoted files (W2).
 
 … syncOnce :file: main.zig
 [source,zig]
@@ -800,9 +853,9 @@ const SyncResult = struct {
 fn syncOnce(ctx: Context, options: Options, args: []const []const u8) !SyncResult {
     var found: []const types.Document = &.{};
     const built = (try buildInto(ctx, options.positional, &found)) orelse {
-        return .{ .code = 1, .watched = try watchedPaths(ctx, options, found, &.{}) };
+        return .{ .code = 1, .watched = try watchedPaths(ctx, options, found, &.{}, &.{}) };
     };
-    const watched = try watchedPaths(ctx, options, built.docs, built.files);
+    const watched = try watchedPaths(ctx, options, built.docs, built.files, built.quotes);
 
     var dir = Io.Dir.cwd().openDir(ctx.io, options.out_dir, .{}) catch |e| {
         try ctx.err.print("{s}: {s}\n", .{ options.out_dir, @errorName(e) });
@@ -820,6 +873,11 @@ fn syncOnce(ctx: Context, options: Options, args: []const []const u8) !SyncResul
     … sync, the state of each file
     switch (sync.direction(states)) {
         .in_sync => {
+            // Q5: the files are in sync, and the quotes may still have to follow theirs.
+            if (try quotesStale(ctx, built.quotes)) {
+                try ctx.out.writeAll("in sync, and quotes are stale: untangling\n");
+                return .{ .code = try untangleCommand(ctx, args), .watched = watched };
+            }
             try ctx.out.writeAll("in sync\n");
             if (try refreshMap(ctx, built, map_dir, map_text)) try ctx.out.writeAll("updated the map\n");
             try next(ctx, "nothing", .{});
@@ -840,6 +898,11 @@ fn syncOnce(ctx: Context, options: Options, args: []const []const u8) !SyncResul
             }
             try ctx.out.writeAll("the documents changed: tangling\n");
             const code = try tangleCommand(ctx, args);
+            // Q5: then the quotes, which tangle never reads.
+            if (code == 0 and try quotesStale(ctx, built.quotes)) {
+                try ctx.out.writeAll("quotes are stale: untangling\n");
+                return .{ .code = try untangleCommand(ctx, args), .watched = watched };
+            }
             if (code == 0) try next(ctx, "nothing; the files follow the documents", .{});
             return .{ .code = code, .watched = watched };
         },
@@ -1065,18 +1128,25 @@ while (true) {
 }
 ----
 
-The set of files to watch is the documents that sync found, and the tangled files. Documents are found even when there are errors in them, so that fixing a document starts a run (W2, W5). Tangled files are given as paths from the current directory, since that is where they are looked at.
+The set of files to watch is the documents that sync found, the tangled files, and the files that quotes name, each once. Documents are found even when there are errors in them, so that fixing a document starts a run (W2, W5). Tangled files are given as paths from the current directory, since that is where they are looked at.
 
 … watchedPaths :file: main.zig
 [source,zig]
 ----
-/// W2: the documents of the set and the tangled files, as paths from the current directory.
-fn watchedPaths(ctx: Context, options: Options, docs: []const types.Document, files: []const tangle.Tangled) ![]const []const u8 {
+/// W2: the documents of the set, the tangled files and the quoted files, as paths from the
+/// current directory.
+fn watchedPaths(ctx: Context, options: Options, docs: []const types.Document, files: []const tangle.Tangled, quotes: []const types.Quote) ![]const []const u8 {
     var paths: std.ArrayList([]const u8) = .empty;
     for (docs) |doc| try paths.append(ctx.arena, doc.path);
     for (files) |file| {
         const path = if (std.mem.eql(u8, options.out_dir, ".")) file.path else try std.fs.path.join(ctx.arena, &.{ options.out_dir, file.path });
         try paths.append(ctx.arena, path);
+    }
+    for (quotes) |q| {
+        const known = for (paths.items) |path| {
+            if (std.mem.eql(u8, path, q.path)) break true;
+        } else false;
+        if (!known) try paths.append(ctx.arena, q.path);
     }
     return paths.items;
 }
@@ -1493,7 +1563,7 @@ fn styleCommand(ctx: Context, args: []const []const u8) !u8 {
 }
 ----
 
-`blocks` lists the blocks of a document set, one line each, so that a writer can learn the names it needs, and where the changes are, without reading the documents (B1). It only loads the set: it needs neither the code nor a set whose excerpts resolve, since it is meant for documents being written (B2). The marks come from `marks.zig`.
+`blocks` lists the blocks of a document set, one line each, so that a writer can learn the names it needs, and where the changes are, without reading the documents (B1). It only loads the set: it needs neither the code nor a set whose excerpts resolve, since it is meant for documents being written (B2). The marks come from `marks.zig`. Quotes are listed among the blocks, in reading order, with `(quote)` for a name and their path from the current directory. They mark no changes, so `--changed` leaves them out.
 
 … blocksCommand :file: main.zig
 [source,zig]
@@ -1509,7 +1579,17 @@ fn blocksCommand(ctx: Context, args: []const []const u8) !u8 {
         try printDiagnostics(ctx, &diags, set.docs);
         return 1;
     }
-    for (set.blocks) |block| {
+    for (set.listed) |item| {
+        const block = switch (item) {
+            .block => |b| set.blocks[b],
+            .quote => |q| {
+                // B1: a quote, under its path from the current directory.
+                if (options.changed) continue;
+                const quoted = set.quotes[q];
+                try ctx.out.print("{s}:{d}  {s}  (quote)  {d} {s}\n", .{ set.docs[quoted.doc].path, quoted.line, quoted.path, quoted.lines.len, if (quoted.lines.len == 1) "line" else "lines" });
+                continue;
+            },
+        };
         const doc = set.docs[block.label.doc];
         const m = marks.blockMarks(doc, block);
         if (options.changed and m.changed == null and m.removed == null) continue;
@@ -3537,7 +3617,7 @@ defer out.flush() catch {};
 defer err.flush() catch {};
 ----
 
-The first argument selects the command, and the newest are `untangle`, `sync`, `watch`, `style`, `selection`, `adopt`, `blocks`, `assemble` and `setup`. Setup gets the environment as well, and so does every command through its context, which watch's live pages need (E2, E6). An error that escapes a command, such as a failed write, is printed with its name and exits with 1.
+The first argument selects the command, and the newest are `untangle`, `sync`, `watch`, `style`, `selection`, `adopt`, `blocks`, `quotes`, `assemble` and `setup`. Setup gets the environment as well, and so does every command through its context, which watch's live pages need (E2, E6). An error that escapes a command, such as a failed write, is printed with its name and exits with 1.
 
 … main, dispatch :file: main.zig
 [source,zig]
@@ -3554,6 +3634,7 @@ const code = run: {
     if (std.mem.eql(u8, command, "selection")) break :run selectionCommand(ctx, rest);
     if (std.mem.eql(u8, command, "adopt")) break :run adoptCommand(ctx, rest);
     if (std.mem.eql(u8, command, "blocks")) break :run blocksCommand(ctx, rest);
+    if (std.mem.eql(u8, command, "quotes")) break :run quotesCommand(ctx, rest);
     if (std.mem.eql(u8, command, "assemble")) break :run assembleCommand(ctx, rest);
     if (std.mem.eql(u8, command, "setup")) break :run setupCommand(ctx, init.environ_map, rest);
     if (std.mem.eql(u8, command, "guide")) {

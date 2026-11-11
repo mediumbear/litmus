@@ -1,0 +1,22 @@
+= The Loop
+
+The engine steps once a frame:
+
+… :quote: ../engine/loop.zig
+[source,zig]
+----
+pub fn step() void {
+    physics();
+    render();
+}
+----
+
+A sample calls it:
+
+… :file: sample/main.zig
+[source,zig]
+----
+pub fn main() void {
+    engine.step(1.0 / 60.0);
+}
+----

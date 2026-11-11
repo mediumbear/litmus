@@ -13,3 +13,11 @@
 … :x :file: d.txt
 ----
 ----
+
+… name :quote: x.zig
+----
+----
+
+… :quote: x.zig :file: y.txt
+----
+----

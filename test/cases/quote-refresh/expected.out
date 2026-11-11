@@ -1,0 +1,5 @@
+refreshed 3 quotes
+needs prose: doc/guide.adoc:5 (quote of engine/world.zig) changed
+needs prose: doc/guide.adoc:16 (quote of engine/world.zig) changed
+needs prose: doc/guide.adoc:27 (quote of engine/world.zig) changed
+next: write prose for the 3 quotes listed above, then run litmus check

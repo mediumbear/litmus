@@ -1,0 +1,9 @@
+= Delimiters
+
+… :quote: ../src/m.lua
+----
+function m.run()
+  start()
+  stop()
+end
+----

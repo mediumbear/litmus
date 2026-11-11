@@ -32,6 +32,21 @@ pub const Label = struct {
     executable: bool,
 };
 
+/// A quote (Q1): a block that shows lines of a file the documents do not tangle. Tangle
+/// never reads it, and untangle keeps it up to date with the file.
+pub const Quote = struct {
+    doc: u32,
+    /// The line of its label.
+    line: u32,
+    /// The path as the label writes it, relative to the document.
+    written: []const u8,
+    /// The path from the current directory.
+    path: []const u8,
+    /// The document line of its first line of code.
+    first_line: u32,
+    lines: []const []const u8,
+};
+
 /// An excerpt command inside a labeled block (L3).
 pub const Command = struct {
     /// The index of the line in the block.

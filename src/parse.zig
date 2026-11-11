@@ -26,6 +26,9 @@ pub const Parsed = struct {
     style: ?Include = null,
     /// Whether the document says `:litmus-companion:` (L11).
     companion: bool = false,
+    /// The quotes (Q1), in the order of the document. Their `path` is still as written:
+    /// the document set joins it to the document's directory.
+    quotes: []const types.Quote = &.{},
 };
 
 const blank = " \t\r";
@@ -59,15 +62,25 @@ pub fn normalizePath(arena: Allocator, path: []const u8) ![]const u8 {
     return out.items;
 }
 
-const ParsedLabel = struct { name: ?[]const u8, path: []const u8, executable: bool };
+const ParsedLabel = struct { name: ?[]const u8, path: []const u8, executable: bool, quote: bool = false };
+
+/// Why a quote's path breaks Q1, or null if it is fine. Unlike a `:file:` path it may go
+/// up with `..`, as an include may (L6).
+fn quotePathProblem(path: []const u8) ?[]const u8 {
+    if (path.len == 0) return "the quote's path is empty";
+    if (path[0] == '/') return "the quote's path must be relative";
+    if (std.mem.indexOfScalar(u8, path, '\t') != null) return "the path has a tab";
+    return null;
+}
 
 fn isAttribute(word: []const u8) bool {
     return word.len >= 3 and word[0] == ':' and word[word.len - 1] == ':';
 }
 
-/// Reads the text of a document command (L1, L9). Reports C11 and C7 itself.
+/// Reads the text of a document command (L1, L9, Q1). Reports C11 and C7 itself.
 fn parseLabel(diags: *Diagnostics, doc: u32, line: u32, text: []const u8) !?ParsedLabel {
     var file_at: ?usize = null; // where the text after `:file:` starts
+    var quote_at: ?usize = null; // where the text after `:quote:` starts
     var file_start: usize = 0;
     var path_end: usize = text.len;
     var executable = false;
@@ -79,29 +92,50 @@ fn parseLabel(diags: *Diagnostics, doc: u32, line: u32, text: []const u8) !?Pars
         while (i < text.len and std.mem.indexOfScalar(u8, blank, text[i]) == null) i += 1;
         const word = text[start..i];
         if (!isAttribute(word)) continue;
-        if (std.mem.eql(u8, word, ":file:")) {
-            if (file_at != null) {
-                try diags.add(doc, line, "C11: the label has :file: twice", .{});
+        const is_file = std.mem.eql(u8, word, ":file:");
+        if (is_file or std.mem.eql(u8, word, ":quote:")) {
+            if (file_at != null or quote_at != null) {
+                if ((file_at != null) == is_file) {
+                    try diags.add(doc, line, "C11: the label has {s} twice", .{word});
+                } else {
+                    try diags.add(doc, line, "C11: the label has both :file: and :quote:", .{});
+                }
                 ok = false;
             } else {
-                file_at = i;
+                if (is_file) file_at = i else quote_at = i;
                 file_start = start;
             }
         } else if (std.mem.eql(u8, word, ":executable:") and file_at != null) {
             executable = true;
             path_end = @min(path_end, start);
-        } else {
-            try diags.add(doc, line, "C11: the label has the attribute {s}, and only :file: and :executable: are allowed", .{word});
+        } else if (std.mem.eql(u8, word, ":executable:") and quote_at != null) {
+            try diags.add(doc, line, "C11: a quote's label has :executable:, which is for a file root", .{});
             ok = false;
-            if (file_at != null) path_end = @min(path_end, start);
+        } else {
+            try diags.add(doc, line, "C11: the label has the attribute {s}, and only :file:, :executable: and :quote: are allowed", .{word});
+            ok = false;
+            if (file_at != null or quote_at != null) path_end = @min(path_end, start);
         }
     }
-    const at = file_at orelse {
-        if (ok) try diags.add(doc, line, "C11: the label has no :file:", .{});
+    const at = file_at orelse quote_at orelse {
+        if (ok) try diags.add(doc, line, "C11: the label has no :file: and no :quote:", .{});
         return null;
     };
     if (!ok) return null;
     const name = std.mem.trim(u8, text[0..file_start], blank);
+    if (quote_at != null) {
+        // Q1: a quote has a path and nothing else.
+        if (name.len > 0) {
+            try diags.add(doc, line, "C11: a quote's label has a name", .{});
+            return null;
+        }
+        const path = std.mem.trim(u8, text[at..path_end], blank);
+        if (quotePathProblem(path)) |problem| {
+            try diags.add(doc, line, "C7: {s}", .{problem});
+            return null;
+        }
+        return .{ .name = null, .path = path, .executable = false, .quote = true };
+    }
     if (name.len > 0 and name[0] == ':') {
         try diags.add(doc, line, "C11: a name may not start with ':'", .{});
         return null;
@@ -126,6 +160,7 @@ fn includePath(line: []const u8) ?[]const u8 {
 pub fn parse(arena: Allocator, doc_index: u32, doc: Document, diags: *Diagnostics) !Parsed {
     var scanner = scan.Scanner.init(doc.format);
     var blocks: std.ArrayList(Block) = .empty;
+    var quotes: std.ArrayList(types.Quote) = .empty;
     var includes: std.ArrayList(Include) = .empty;
 
     var litmus_dir: []const u8 = "";
@@ -136,6 +171,9 @@ pub fn parse(arena: Allocator, doc_index: u32, doc: Document, diags: *Diagnostic
 
     var pending: ?Label = null;
     var block_label: ?Label = null;
+    // A quote's label, waiting for its block, and the label of the open quote (Q1).
+    var pending_quote: ?Include = null;
+    var block_quote: ?Include = null;
     var block_open: usize = 0; // the index of the line that opened the block
     var commands: std.ArrayList(Command) = .empty;
 
@@ -147,14 +185,18 @@ pub fn parse(arena: Allocator, doc_index: u32, doc: Document, diags: *Diagnostic
             .open => {
                 block_open = index;
                 block_label = pending;
+                block_quote = pending_quote;
                 pending = null;
+                pending_quote = null;
                 commands = .empty;
                 continue;
             },
             .code => {
-                if (block_label == null) continue;
+                if (block_label == null and block_quote == null) continue;
                 if (doc.format == .asciidoc and std.mem.startsWith(u8, line, "include::")) {
                     try diags.add(doc_index, n, "C7: an include inside a labeled block", .{});
+                } else if (block_quote != null) {
+                    // Q3: in a quote, a Litmus command is an elision, read when the quote is found.
                 } else if (scan.commandOf(line)) |command| {
                     const name = std.mem.trim(u8, command.text, blank);
                     try commands.append(arena, .{ .index = @intCast(index - block_open - 1), .indent = command.indent, .name = name });
@@ -170,7 +212,18 @@ pub fn parse(arena: Allocator, doc_index: u32, doc: Document, diags: *Diagnostic
                         .commands = try commands.toOwnedSlice(arena),
                     });
                 }
+                if (block_quote) |label| {
+                    try quotes.append(arena, .{
+                        .doc = doc_index,
+                        .line = label.line,
+                        .written = label.path,
+                        .path = label.path,
+                        .first_line = @intCast(block_open + 2),
+                        .lines = doc.lines[block_open + 1 .. index],
+                    });
+                }
                 block_label = null;
+                block_quote = null;
                 continue;
             },
             .prose, .skip, .command, .include, .dir, .style, .companion => {},
@@ -180,11 +233,19 @@ pub fn parse(arena: Allocator, doc_index: u32, doc: Document, diags: *Diagnostic
             try diags.add(doc_index, label.line, "C5: the label is not followed by a code block", .{});
             pending = null;
         }
+        if (pending_quote) |label| {
+            try diags.add(doc_index, label.line, "C5: the label is not followed by a code block", .{});
+            pending_quote = null;
+        }
         switch (kind) {
             .command => {
                 command_seen = true;
                 const command = scan.commandOf(line).?;
                 const parsed = (try parseLabel(diags, doc_index, n, command.text)) orelse continue;
+                if (parsed.quote) {
+                    pending_quote = .{ .line = n, .path = parsed.path };
+                    continue;
+                }
                 const file = if (litmus_dir.len == 0)
                     try normalizePath(arena, parsed.path)
                 else
@@ -235,8 +296,9 @@ pub fn parse(arena: Allocator, doc_index: u32, doc: Document, diags: *Diagnostic
         }
     }
     if (pending) |label| try diags.add(doc_index, label.line, "C5: the label is not followed by a code block", .{});
+    if (pending_quote) |label| try diags.add(doc_index, label.line, "C5: the label is not followed by a code block", .{});
     if (scanner.inCodeBlock()) try diags.add(doc_index, @intCast(block_open + 1), "C6: the code block is never closed", .{});
-    return .{ .blocks = try blocks.toOwnedSlice(arena), .includes = try includes.toOwnedSlice(arena), .style = style, .companion = companion };
+    return .{ .blocks = try blocks.toOwnedSlice(arena), .includes = try includes.toOwnedSlice(arena), .style = style, .companion = companion, .quotes = try quotes.toOwnedSlice(arena) };
 }
 
 // Tests ----------------------------------------------------------------------
@@ -321,6 +383,34 @@ test "C11: no :file:, another attribute, a repeated :file:, a name starting with
     const r = try run(a, .asciidoc, "… a:file:b :file: x\n----\n----\n");
     try r.expectNoDiags();
     try t.expectEqualStrings("a:file:b", r.parsed.blocks[0].label.name.?);
+}
+
+test "Q1, Q3, C11, C7: a quote's label, its block, and its elisions" {
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const r = try run(a, .asciidoc, "… :quote: ../src/a.zig\n[source,zig]\n----\nfn a() {\n    … the body\n}\n----\n… :file: x\n----\n----\n");
+    try r.expectNoDiags();
+    try t.expectEqual(1, r.parsed.quotes.len);
+    try t.expectEqual(1, r.parsed.blocks.len);
+    const q = r.parsed.quotes[0];
+    try t.expectEqualStrings("../src/a.zig", q.written);
+    try t.expectEqual(1, q.line);
+    try t.expectEqual(4, q.first_line);
+    try t.expectEqual(3, q.lines.len);
+    // The elision is not an excerpt command, so nothing names an excerpt.
+    try t.expectEqual(0, r.parsed.blocks[0].commands.len);
+    try (try run(a, .asciidoc, "… name :quote: a.zig\n----\n----\n")).expectDiag(1, "has a name");
+    try (try run(a, .asciidoc, "… :quote: a.zig :executable:\n----\n----\n")).expectDiag(1, ":executable:");
+    try (try run(a, .asciidoc, "… :quote: a.zig :file: b\n----\n----\n")).expectDiag(1, "both");
+    try (try run(a, .asciidoc, "… :quote: a :quote: b\n----\n----\n")).expectDiag(1, "twice");
+    try (try run(a, .asciidoc, "… :quote: /abs.zig\n----\n----\n")).expectDiag(1, "C7");
+    try (try run(a, .asciidoc, "… :quote:\n----\n----\n")).expectDiag(1, "C7");
+    try (try run(a, .asciidoc, "… :quote: a.zig\n\n")).expectDiag(1, "C5");
+    // M2: in Markdown too.
+    const md = try run(a, .markdown, "… :quote: a.zig\n```zig\nx\n```\n");
+    try md.expectNoDiags();
+    try t.expectEqual(1, md.parsed.quotes.len);
 }
 
 test "L2: attribute and title lines may sit between a label and its block" {

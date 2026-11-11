@@ -1,0 +1,1 @@
+litmus untangle doc/p.adoc 2>&1; litmus check doc/p.adoc 2>&1; litmus untangle doc/q.adoc 2>&1; true

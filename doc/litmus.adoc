@@ -159,7 +159,7 @@ Since every label names its file, a reader or an agent knows where a block lands
 
 == The Map
 
-Tangle writes `.litmus/map` in the output directory, or `.litmus/maps/ID` for a book of a shelf (K4). For every line of every tangled file, it says where the line came from, and it records what tangle last wrote (T6). The map is not committed. Losing it loses nothing: tangle then accepts a file that equals its tangled text as unchanged.
+Tangle writes `.litmus/map` in the output directory, or `.litmus/maps/ID` there for a book of a shelf (K4). For every line of every tangled file, it says where the line came from, and it records what tangle last wrote (T6). The map is not committed. Losing it loses nothing: tangle then accepts a file that equals its tangled text as unchanged.
 
 The map is text. The first line is `litmus map 1`. Each file starts with a line of three fields separated by tabs: `file`, its path, and the SHA-256 of the text tangle wrote, in lowercase hexadecimal. Then one line per _run_, a group of consecutive lines of the file that come from consecutive lines of one block. A run has six fields, separated by tabs:
 
@@ -401,13 +401,13 @@ A quote is found in its file by its own lines. It needs no line numbers, which b
 
 *Rule Q2.* Tangle ignores quotes. They are part of no file root and no excerpt, C1 to C4 do not apply to them, and they do not count in the documents' hash (U7). For the direction of sync, a quote is like prose: changing it never makes the documents differ from the map.
 
-*Rule Q3.* In a quote, every Litmus command is an _elision_. It stands for one or more lines of the file that the quote leaves out. The text after the `…` is for the reader, and may be empty. The lines between elisions, and before the first and after the last, are the quote's _parts_. A part is never empty.
+*Rule Q3.* In a quote, every Litmus command is an _elision_. It stands for one or more lines of the file that the quote leaves out. The text after the `…` is for the reader, and may be empty. The runs of lines between elisions, and before the first and after the last, are the quote's _parts_. A quote has at least one part. An elision may come first or last, and two elisions in a row stand for one.
 
-*Rule Q4.* A quote may leave out an indent that its lines share. A quote _matches_ its file when there is one string, the quote's indent, such that each part equals consecutive lines of the file with the indent put in front of every non-empty line, and the parts come in the file in their order, with at least one line between two parts where an elision stands between them. An empty line of a quote matches a file line that is empty or holds only spaces and tabs. A quote that matches is _fresh_, wherever and however often it matches.
+*Rule Q4.* A quote may leave out an indent that its lines share. A quote _matches_ its file when there is one string, the quote's indent, such that each part equals consecutive lines of the file with the indent put in front of every non-empty line, and the parts come in the file in their order, with at least one line between two parts, and one line before the first part or after the last where an elision stands there. An empty line of a quote matches a file line that is empty or holds only spaces and tabs. A quote that matches is _fresh_, wherever and however often it matches.
 
-*Rule Q5.* Untangle refreshes every quote that is not fresh, whether or not the files that the documents tangle changed (U1). Each part, in order, is placed in the file by the lines it shares with the file once each, and then aligned with the file by the line diff (U2). Its new lines are the file's lines from the one its first line became to the one its last line became, a changed line becoming the line that replaced it, with the quote's indent taken off. The elisions are kept.
+*Rule Q5.* Untangle refreshes every quote that is not fresh, whether or not the files that the documents tangle changed (U1). Sync does the same after what its direction calls for, even when it finds the files in sync. The lines that occur once in the quote and once in the file, in the longest run of them that the file keeps in order, are its _anchors_. The first anchor fixes the quote's indent. Each part that holds an anchor is placed by its anchors, after the part before it, and aligned with the file there by the line diff (U2). Its new lines are the file's lines from the one its first line became to the one its last line became, a changed line becoming the line that replaced it if it is still like it, with the same start or end for half its length. A part that holds no anchor is placed in the gap that its neighbours leave, where each of its lines is the file's line or like it, and keeps its number of lines. The quote's indent is taken off the new lines, and the elisions are kept.
 
-*Rule Q6.* A quote that cannot be refreshed is reported, not guessed: its file is missing, the first or last line of a part became no line of the file, fewer than half of a part's non-empty lines are still in the file, two parts would overlap or come out of order, or a new line does not start with the quote's indent. As with U5, if anything is reported, untangle writes nothing.
+*Rule Q6.* A quote that cannot be refreshed is reported, not guessed: its file is missing, the first or last line of a part became no line of the file, fewer than half of the quote's non-empty lines are still in the file, two parts would overlap or come out of order, a new line does not start with the quote's indent, or a new line would read as an elision or end the block. A quote's path is relative to the current directory when it is printed. As with U5, if anything is reported, untangle writes nothing.
 
 *Rule Q7.* Untangle reports every quote it refreshed as _needs prose_, whether it grew or not, since the prose around a changed quote may no longer be true: `needs prose: guide.adoc:88 (quote of ../engine/src/world.zig) changed`.
 
@@ -434,11 +434,11 @@ A book owns the files it tangles, and other books refer to them: to code by quot
 
 *Rule K2.* A book is the document set of its main document (L6). Its title is its main document's title. A document belongs to one book only.
 
-*Rule K3.* In a shelf, `DIR` is the current directory, and `-o` is an error. A command that takes documents and is given none acts on every book of the shelf, in order, each as if its main document alone had been named. `-b ID`, which may be given more than once, picks books instead. A command given a book's main document acts on that book. A command given any other documents works as it does without a shelf.
+*Rule K3.* A command that takes documents and is given none acts on every book of the shelf, in order, each as if its main document alone had been named, and prints `book ID` before each book's output. `-b ID`, which may be given more than once, picks books instead. A command given a book's main document acts on that book. A command given any other documents works as it does without a shelf.
 
-*Rule K4.* Each book has its own map, `.litmus/maps/ID`, a companion's too (R2). Tangling one book never changes another book's map.
+*Rule K4.* Each book has its own map, `DIR/.litmus/maps/ID`. A companion's is `.litmus/maps/ID` in the current directory, since nothing is written under `DIR` (R2). Tangling one book never changes another book's map.
 
-*Rule K5.* No two books that are not companions tangle the same file. Tangle and untangle check a book's files against the other books' maps, and `check` given no documents loads every book and checks them all. A companion owns nothing, so it may follow a file that another book tangles.
+*Rule K5.* No two books that are not companions tangle the same file. A command that acts on books reads the documents of every book of the shelf first, and reports C14 and C15 before it does anything. A companion owns nothing, so it may follow a file that another book tangles.
 
 *Rule K6.* `litmus where FILE:LINE` in a shelf looks in every book's map, and puts the book's id in front of what it prints: `vm: doc/vm/frames.adoc:120 (Frame.push)`.
 
@@ -488,7 +488,7 @@ The body is the lines after the declaration line, up to the closing line. Every 
 
 `litmus blocks` lets a writer, often an agent, learn the names and sizes of a document's blocks without reading the document.
 
-*Rule B1.* Each line is `DOCUMENT:LINE  FILE  NAME  N lines`, with two spaces between the fields. `LINE` is the line of the block's label, `NAME` is `(file root)` for a file root and `(quote)` for a quote, whose `FILE` is its path as written, and `N` counts the block's lines of code. A block that marks lines (L12) adds `  changed RANGES` and `  removed N`, as its source line says them.
+*Rule B1.* Each line is `DOCUMENT:LINE  FILE  NAME  N lines`, with two spaces between the fields. `LINE` is the line of the block's label, `NAME` is `(file root)` for a file root and `(quote)` for a quote, whose `FILE` is its path from the current directory, and `N` counts the block's lines of code. A block that marks lines (L12) adds `  changed RANGES` and `  removed N`, as its source line says them.
 
 *Rule B2.* Blocks reads the documents only. It does not need the code, and it reports the errors that loading the set finds (C5 to C11), but not those of excerpts (C1 to C4).
 
