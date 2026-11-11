@@ -570,10 +570,9 @@ fn whereCommand(ctx: Context, args: []const []const u8) !u8 {
                     try ctx.err.print("{s}:{d}: no such line\n", .{ path, line });
                     return 1;
                 },
+                // Not a book's file: the map of `DIR`, as without a shelf.
                 .none => {},
             }
-            try ctx.err.print("{s}: not a file that a book of the shelf tangles; their maps are in .litmus/maps\n", .{path});
-            return 1;
         }
     }
 

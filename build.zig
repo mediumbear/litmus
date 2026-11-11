@@ -46,12 +46,12 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run the unit tests, and check that the book still tangles to the sources");
     test_step.dependOn(&b.addRunArtifact(tests).step);
 
-    // The book, where there is one, must tangle to the files that are here. The
-    // sources tangled from it into a temporary directory do not have it.
-    const book = "doc/implementation.adoc";
-    if (std.Io.Dir.cwd().access(b.graph.io, book, .{})) |_| {
+    // The books of the shelf, where there is one, must tangle to the files that are
+    // here (K3). The sources tangled from the book into a temporary directory do not
+    // have it.
+    if (std.Io.Dir.cwd().access(b.graph.io, "litmus.shelf", .{})) |_| {
         const check_book = b.addRunArtifact(exe);
-        check_book.addArgs(&.{ "check", "-o", ".", book });
+        check_book.addArgs(&.{ "check", "-o", "." });
         check_book.setCwd(b.path("."));
         // It reads files that the build does not know about, so it must always run.
         check_book.has_side_effects = true;

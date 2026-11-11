@@ -315,6 +315,8 @@ speed() {
 # The fixed point: the book tangles to the repository, a Litmus built from that tangles it again.
 self() {
   local book=doc/implementation.adoc one=$work/one two=$work/two
+  # The book is a book of the shelf, so its map is the book's (K4).
+  map=.litmus/maps/implementation
   (cd "$root" && "$litmus" tangle -o "$one" "$book") || fail self "the book does not tangle"
   compare_with_repo self-one "$one"
   # What `litmus setup` carries is not in the book, but the build embeds it (H2).
@@ -331,7 +333,7 @@ compare_with_repo() {
   while IFS=$'\t' read -r first path _; do
     [ "$first" = file ] || continue
     cmp -s "$2/$path" "$root/$path" || fail "$1" "$path differs from the repository"
-  done < "$2/.litmus/map"
+  done < "$2/$map"
 }
 
 case $mode in

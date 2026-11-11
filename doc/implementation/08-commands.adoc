@@ -587,7 +587,7 @@ fn checkWith(ctx: Context, options: Options) !u8 {
 
 `where` reads the map. It needs no document, unless the map belongs to a companion, which keeps its map beside the document (R2): then the document is given too, before the target. The argument is `FILE:LINE`, split at the last colon, so a path may hold one.
 
-On a shelf, `where` with no document looks in every book's map, since a line could come from any book (K6). The books tangle different files (C15), so at most one map has the file, and the answer names the book: `ID: doc:line (excerpt)`. A map that is missing or cannot be read is passed over. When no book has the file, `where` goes on as without a shelf, and reads `.litmus/map`.
+On a shelf, `where` with no document looks in every book's map, since a line could come from any book (K6). The books tangle different files (C15), so at most one map has the file, and the answer names the book: `ID: doc:line (excerpt)`. A map that is missing or cannot be read is passed over. When no book has the file, `where` goes on as without a shelf, and reads `DIR/.litmus/map`. The golden cases rely on that: they run from this repository's root, which is a shelf, and ask `where` about files tangled into a folder of their own.
 
 … whereCommand :file: main.zig
 [source,zig]
@@ -613,10 +613,9 @@ fn whereCommand(ctx: Context, args: []const []const u8) !u8 {
                     try ctx.err.print("{s}:{d}: no such line\n", .{ path, line });
                     return 1;
                 },
+                // Not a book's file: the map of `DIR`, as without a shelf.
                 .none => {},
             }
-            try ctx.err.print("{s}: not a file that a book of the shelf tangles; their maps are in .litmus/maps\n", .{path});
-            return 1;
         }
     }
 

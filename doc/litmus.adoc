@@ -440,7 +440,7 @@ A book owns the files it tangles, and other books refer to them: to code by quot
 
 *Rule K5.* No two books that are not companions tangle the same file. A command that acts on books reads the documents of every book of the shelf first, and reports C14 and C15 before it does anything. A companion owns nothing, so it may follow a file that another book tangles.
 
-*Rule K6.* `litmus where FILE:LINE` in a shelf looks in every book's map, and puts the book's id in front of what it prints: `vm: doc/vm/frames.adoc:120 (Frame.push)`.
+*Rule K6.* `litmus where FILE:LINE` in a shelf looks in every book's map, and puts the book's id in front of what it prints: `vm: doc/vm/frames.adoc:120 (Frame.push)`. When no book tangles the file, it reads `DIR/.litmus/map` as without a shelf.
 
 *Rule K7.* `litmus watch` given no documents watches the whole shelf. Its watched files are every book's documents, the files they tangle, and the files their quotes name. A run syncs each book whose documents or files changed, and then refreshes the quotes of every book (Q5). With `--live`, it serves the pages of every book.
 

@@ -1,0 +1,3 @@
+# The books of Litmus (K1): an id, and the main document.
+spec            doc/litmus.adoc
+implementation  doc/implementation.adoc

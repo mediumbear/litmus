@@ -106,17 +106,17 @@ const test_step = b.step("test", "Run the unit tests, and check that the book st
 test_step.dependOn(&b.addRunArtifact(tests).step);
 ----
 
-If the book exists, `zig build test` also runs `litmus check` on it, from the project's root. The check is skipped when the book is not there. That is the case in the directory the self test builds in, which holds only the sources tangled from the book. Since the check reads files that the build does not know about, it is marked to run every time.
+The repository is a shelf of two books, the spec and this one. If the shelf exists, `zig build test` also runs `litmus check` with no documents, from the project's root, which checks every book (K3). The check is skipped when the shelf is not there. That is the case in the directory the self test builds in, which holds only the sources tangled from the book. Since the check reads files that the build does not know about, it is marked to run every time.
 
 … build, the book :file: build.zig
 [source,zig]
 ----
-// The book, where there is one, must tangle to the files that are here. The
-// sources tangled from it into a temporary directory do not have it.
-const book = "doc/implementation.adoc";
-if (std.Io.Dir.cwd().access(b.graph.io, book, .{})) |_| {
+// The books of the shelf, where there is one, must tangle to the files that are
+// here (K3). The sources tangled from the book into a temporary directory do not
+// have it.
+if (std.Io.Dir.cwd().access(b.graph.io, "litmus.shelf", .{})) |_| {
     const check_book = b.addRunArtifact(exe);
-    check_book.addArgs(&.{ "check", "-o", ".", book });
+    check_book.addArgs(&.{ "check", "-o", "." });
     check_book.setCwd(b.path("."));
     // It reads files that the build does not know about, so it must always run.
     check_book.has_side_effects = true;
@@ -726,7 +726,7 @@ speed() {
 
 === The self test
 
-The self test tangles the book into a temporary directory with the Litmus it was given, and compares each file the map lists with the one in the repository. Then it builds a Litmus from the tangled directory with the Zig in `tools/zig`, with the weave and `share/` copied in, since the build embeds them and the book does not hold them, runs its unit tests, and tangles the book with it into a second directory. The second set of files must equal the repository's too, and the two maps must be equal, which is the fixed point.
+The self test tangles the book into a temporary directory with the Litmus it was given, and compares each file the map lists with the one in the repository. The book is a book of the shelf, so its map is `.litmus/maps/implementation` (K4). Then it builds a Litmus from the tangled directory with the Zig in `tools/zig`, with the weave and `share/` copied in, since the build embeds them and the book does not hold them, runs its unit tests, and tangles the book with it into a second directory. The second set of files must equal the repository's too, and the two maps must be equal, which is the fixed point.
 
 … self :file: test/run.sh
 [source,bash]
@@ -734,6 +734,8 @@ The self test tangles the book into a temporary directory with the Litmus it was
 # The fixed point: the book tangles to the repository, a Litmus built from that tangles it again.
 self() {
   local book=doc/implementation.adoc one=$work/one two=$work/two
+  # The book is a book of the shelf, so its map is the book's (K4).
+  map=.litmus/maps/implementation
   (cd "$root" && "$litmus" tangle -o "$one" "$book") || fail self "the book does not tangle"
   compare_with_repo self-one "$one"
   # What `litmus setup` carries is not in the book, but the build embeds it (H2).
@@ -750,7 +752,7 @@ compare_with_repo() {
   while IFS=$'\t' read -r first path _; do
     [ "$first" = file ] || continue
     cmp -s "$2/$path" "$root/$path" || fail "$1" "$path differs from the repository"
-  done < "$2/.litmus/map"
+  done < "$2/$map"
 }
 ----
 
