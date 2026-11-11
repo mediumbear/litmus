@@ -434,7 +434,7 @@ A book owns the files it tangles, and other books refer to them: to code by quot
 
 *Rule K2.* A book is the document set of its main document (L6). Its title is its main document's title. A document belongs to one book only.
 
-*Rule K3.* A command that takes documents and is given none acts on every book of the shelf, in order, each as if its main document alone had been named, and prints `book ID` before each book's output. `-b ID`, which may be given more than once, picks books instead. A command given a book's main document acts on that book. A command given any other documents works as it does without a shelf.
+*Rule K3.* A command that takes documents and is given none acts on every book of the shelf, in order, each as if its main document alone had been named, and prints `book ID` before each book's output. Tangle then passes over a companion book, since it never writes to the code (R3), and brings the companion's map up to date when its code is the files' (R2). `-b ID`, which may be given more than once, picks books instead. A command given a book's main document acts on that book. A command given any other documents works as it does without a shelf.
 
 *Rule K4.* Each book has its own map, `DIR/.litmus/maps/ID`. A companion's is `.litmus/maps/ID` in the current directory, since nothing is written under `DIR` (R2). Tangling one book never changes another book's map.
 

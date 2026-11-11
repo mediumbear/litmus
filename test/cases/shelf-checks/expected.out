@@ -1,0 +1,13 @@
+litmus.shelf:2: C13: the id bad! may hold only letters, digits, '-' and '_'
+litmus.shelf:3: C13: the book lonely names no main document
+litmus.shelf:4: C13: the id ok is already the book of line 1
+litmus.shelf:5: C13: the main document doc/gone.adoc does not exist
+litmus.shelf:6: C13: doc/notes.txt is not a .adoc, .asciidoc, .asc or .md document
+litmus.shelf:2: C13: the id bad! may hold only letters, digits, '-' and '_'
+litmus.shelf:3: C13: the book lonely names no main document
+litmus.shelf:4: C13: the id ok is already the book of line 1
+litmus.shelf:5: C13: the main document doc/gone.adoc does not exist
+litmus.shelf:6: C13: doc/notes.txt is not a .adoc, .asciidoc, .asc or .md document
+ok  doc/ok.adoc  OK
+gone  doc/gone.adoc  (no title)
+notes  doc/notes.txt  (no title)

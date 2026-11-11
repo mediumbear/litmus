@@ -57,8 +57,13 @@ pub fn writeAtomic(io: Io, dir: Dir, path: []const u8, bytes: []const u8, execut
 
 /// Writes the tangled files under `dir`, and the map text with them.
 pub fn write(io: Io, arena: Allocator, dir: Dir, files: []const tangle.Tangled, map_text: []const u8, force: bool) !Outcome {
+    return writeAt(io, arena, dir, files, map_text, force, map_path);
+}
+
+/// Like `write`, with the map at `map_file` under `dir`, as a book of a shelf has it (K4).
+pub fn writeAt(io: Io, arena: Allocator, dir: Dir, files: []const tangle.Tangled, map_text: []const u8, force: bool, map_file: []const u8) !Outcome {
     // The previous map says what tangle last wrote.
-    const previous_text = try readOrNull(io, arena, dir, map_path);
+    const previous_text = try readOrNull(io, arena, dir, map_file);
     var previous: ?map.Map = null;
     if (previous_text) |text| {
         previous = map.read(arena, text) catch |err| switch (err) {
@@ -113,7 +118,7 @@ pub fn write(io: Io, arena: Allocator, dir: Dir, files: []const tangle.Tangled, 
     }
 
     if (previous_text == null or !std.mem.eql(u8, previous_text.?, map_text)) {
-        try writeAtomic(io, dir, map_path, map_text, false);
+        try writeAtomic(io, dir, map_file, map_text, false);
     }
     return .{ .orphans = orphans.items, .written = written.items };
 }

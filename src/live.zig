@@ -260,15 +260,19 @@ fn contentType(path: []const u8) []const u8 {
 pub const State = struct {
     io: Io,
     port: u16,
-    /// The folder of the pages (E1), `DIR` (E4), and the folder that holds the map.
+    /// The folder of the pages (E1), `DIR` (E4), and where the maps are: one for a
+    /// document set, and one for each book of a shelf (K4).
     pages: []const u8,
     out_dir: []const u8,
-    map_dir: []const u8,
+    maps: []const MapAt,
     /// `LITMUS_OPEN` (E6).
     open_template: ?[]const u8,
     /// Goes up after each run, and the pages reload when it does (E2).
     version: std.atomic.Value(u64) = .init(1),
 };
+
+/// A map: the folder that holds it, and its path in that folder.
+pub const MapAt = struct { dir: []const u8, file: []const u8 = output.map_path };
 
 pub fn listen(io: Io, port: u16) !Io.net.Server {
     const address: Io.net.IpAddress = .{ .ip4 = .loopback(port) };
@@ -345,11 +349,20 @@ fn readDoc(state: *State, arena: Allocator, path: []const u8) ?[]const u8 {
     return output.readOrNull(state.io, arena, Io.Dir.cwd(), path) catch null;
 }
 
+/// The maps, as one. The books of a shelf tangle different files (K5), so their maps
+/// together say where every line came from.
 fn readMap(state: *State, arena: Allocator) ?map.Map {
-    var dir = Io.Dir.cwd().openDir(state.io, state.map_dir, .{}) catch return null;
-    defer dir.close(state.io);
-    const text = (output.readOrNull(state.io, arena, dir, output.map_path) catch null) orelse return null;
-    return map.read(arena, text) catch null;
+    var files: std.ArrayList(map.MapFile) = .empty;
+    var found = false;
+    for (state.maps) |at| {
+        var dir = Io.Dir.cwd().openDir(state.io, at.dir, .{}) catch continue;
+        defer dir.close(state.io);
+        const text = (output.readOrNull(state.io, arena, dir, at.file) catch null) orelse continue;
+        const m = map.read(arena, text) catch continue;
+        files.appendSlice(arena, m.files) catch return null;
+        found = true;
+    }
+    return if (found) .{ .files = files.items } else null;
 }
 
 /// E4: writes the selection down, and says where it is.

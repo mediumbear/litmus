@@ -20,7 +20,7 @@ flowchart LR
 
 === Starting the server
 
-Watch starts the server before its first run, when `--live` names a folder of pages. The server needs to know where the map is, for the lines of tangled files (E4, E6), and that depends on whether the set is a companion (R2), so the set is loaded once here. The state is made in the command's arena, which lives as long as watch. `listen` binds to the loopback address only (E1). The server runs concurrently with the loop, on its own unit of concurrency from `Io`, and is never awaited: it ends when watch does.
+Watch starts the server before its first run, when `--live` names a folder of pages. The server needs to know where the maps are, for the lines of tangled files (E4, E6). A document set has one map, and where it is depends on whether the set is a companion (R2). On a shelf, watch with no documents serves every book, and each book has its own map (K4). So the books are picked as `forBooks` picks them (chapter 13), and each set is loaded once here to find its map. The state is made in the command's arena, which lives as long as watch. `listen` binds to the loopback address only (E1). The server runs concurrently with the loop, on its own unit of concurrency from `Io`, and is never awaited: it ends when watch does.
 
 … startLive :file: main.zig
 [source,zig]
@@ -28,17 +28,31 @@ Watch starts the server before its first run, when `--live` names a folder of pa
 /// E1: starts serving the pages beside watch's loop. Prints the problem and returns null if it
 /// cannot.
 fn startLive(ctx: Context, options: Options, pages: []const u8) !?*live.State {
-    // The map is where the set keeps it (R2).
-    var diags = types.Diagnostics.init(ctx.arena);
-    var fs: DiskFs = .{ .io = ctx.io };
-    const set = try docset.load(ctx.arena, &fs, options.positional, &diags);
+    // The maps are where the set keeps its own (R2), or where the books keep theirs (K4).
+    var maps: std.ArrayList(live.MapAt) = .empty;
+    var targets: []const Options = &.{options};
+    if (options.positional.len == 0 or options.books.len > 0) {
+        if (try readShelf(ctx)) |books| {
+            if (try pickBooks(ctx, books.books, options)) |picked| {
+                const list = try ctx.arena.alloc(Options, picked.len);
+                for (picked, list) |book, *o| o.* = try forBook(ctx, options, book);
+                targets = list;
+            }
+        }
+    }
+    for (targets) |target| {
+        var diags = types.Diagnostics.init(ctx.arena);
+        var fs: DiskFs = .{ .io = ctx.io };
+        const set = try docset.load(ctx.arena, &fs, target.positional, &diags);
+        try maps.append(ctx.arena, .{ .dir = mapDirPath(target, set.companion), .file = target.map_file });
+    }
     const state = try ctx.arena.create(live.State);
     state.* = .{
         .io = ctx.io,
         .port = options.port,
         .pages = pages,
         .out_dir = options.out_dir,
-        .map_dir = mapDirPath(options, set.companion),
+        .maps = maps.items,
         .open_template = if (ctx.environ) |env| env.get("LITMUS_OPEN") else null,
     };
     const server = try ctx.arena.create(Io.net.Server);
@@ -445,7 +459,7 @@ fn contentType(path: []const u8) []const u8 {
 
 ==== Serving
 
-`State` is what the server and watch's loop share. Only `version` changes after the start, and it is atomic, since the two run at the same time.
+`State` is what the server and watch's loop share. It holds every map the pages may need, each as a folder and a path in it. Only `version` changes after the start, and it is atomic, since the two run at the same time.
 
 … State :file: live.zig
 [source,zig]
@@ -454,15 +468,19 @@ fn contentType(path: []const u8) []const u8 {
 pub const State = struct {
     io: Io,
     port: u16,
-    /// The folder of the pages (E1), `DIR` (E4), and the folder that holds the map.
+    /// The folder of the pages (E1), `DIR` (E4), and where the maps are: one for a
+    /// document set, and one for each book of a shelf (K4).
     pages: []const u8,
     out_dir: []const u8,
-    map_dir: []const u8,
+    maps: []const MapAt,
     /// `LITMUS_OPEN` (E6).
     open_template: ?[]const u8,
     /// Goes up after each run, and the pages reload when it does (E2).
     version: std.atomic.Value(u64) = .init(1),
 };
+
+/// A map: the folder that holds it, and its path in that folder.
+pub const MapAt = struct { dir: []const u8, file: []const u8 = output.map_path };
 
 pub fn listen(io: Io, port: u16) !Io.net.Server {
     const address: Io.net.IpAddress = .{ .ip4 = .loopback(port) };
@@ -543,7 +561,7 @@ fn handle(state: *State, arena: Allocator, stream: Io.net.Stream, log: *Io.Write
 }
 ----
 
-The two requests that do something. A selection is written with `writeAtomic`, as the map is, so that a hook never reads half of one. A request to open a file is answered only for a block that is in the map: the page names a document and a line, never a file, so it cannot ask to open anything else (E6).
+The two requests that do something. Both read the map, and on a shelf that is every book's map, put together: the books tangle different files (C15), so no file is in two of them. A map that cannot be read is left out, and the request finds no lines in it. A selection is written with `writeAtomic`, as the map is, so that a hook never reads half of one. A request to open a file is answered only for a block that is in the map: the page names a document and a line, never a file, so it cannot ask to open anything else (E6).
 
 … handlers :file: live.zig
 [source,zig]
@@ -553,11 +571,20 @@ fn readDoc(state: *State, arena: Allocator, path: []const u8) ?[]const u8 {
     return output.readOrNull(state.io, arena, Io.Dir.cwd(), path) catch null;
 }
 
+/// The maps, as one. The books of a shelf tangle different files (K5), so their maps
+/// together say where every line came from.
 fn readMap(state: *State, arena: Allocator) ?map.Map {
-    var dir = Io.Dir.cwd().openDir(state.io, state.map_dir, .{}) catch return null;
-    defer dir.close(state.io);
-    const text = (output.readOrNull(state.io, arena, dir, output.map_path) catch null) orelse return null;
-    return map.read(arena, text) catch null;
+    var files: std.ArrayList(map.MapFile) = .empty;
+    var found = false;
+    for (state.maps) |at| {
+        var dir = Io.Dir.cwd().openDir(state.io, at.dir, .{}) catch continue;
+        defer dir.close(state.io);
+        const text = (output.readOrNull(state.io, arena, dir, at.file) catch null) orelse continue;
+        const m = map.read(arena, text) catch continue;
+        files.appendSlice(arena, m.files) catch return null;
+        found = true;
+    }
+    return if (found) .{ .files = files.items } else null;
 }
 
 /// E4: writes the selection down, and says where it is.

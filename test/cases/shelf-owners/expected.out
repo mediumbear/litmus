@@ -1,0 +1,4 @@
+litmus.shelf:2: C14: doc/shared.adoc is in the books vm and live
+litmus.shelf:2: C15: src/vm.zig is tangled by the books vm and live
+litmus: the shelf has no book nothing
+litmus: -b picks books, and documents may not be named with it

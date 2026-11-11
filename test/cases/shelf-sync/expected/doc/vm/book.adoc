@@ -1,0 +1,18 @@
+= The Hop Virtual Machine
+
+The machine runs one step at a time.
+
+… :file: src/vm.zig
+[source,zig]
+----
+pub fn run() void {
+    … dispatch
+    yield();
+}
+----
+
+… dispatch :file: src/vm.zig
+[source,zig]
+----
+step();
+----

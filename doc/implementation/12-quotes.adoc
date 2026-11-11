@@ -846,8 +846,11 @@ fn needsProse(blocks: usize, quotes: usize) []const u8 {
 ----
 /// Q9: each quote, where it starts in its file, and whether it is fresh.
 fn quotesCommand(ctx: Context, args: []const []const u8) !u8 {
-    const options = (try parseOptions(ctx, args, .{})) orelse return 2;
-    if (!try documentsOk(ctx, options.positional)) return 2;
+    const options = (try parseOptions(ctx, args, .{ .books = true })) orelse return 2;
+    return forBooks(ctx, options, quotesWith);
+}
+
+fn quotesWith(ctx: Context, options: Options) !u8 {
     var diags = types.Diagnostics.init(ctx.arena);
     var fs: DiskFs = .{ .io = ctx.io };
     const set = try docset.load(ctx.arena, &fs, options.positional, &diags);

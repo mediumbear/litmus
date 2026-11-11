@@ -17,6 +17,8 @@ document text
     map, output (chapter 7) write the files and the map, without losing anyone's work
     commands  (chapter 8)   tangle, check, where, guide, init, untangle, sync, watch, style
     untangle  (chapter 9)   carry edits of the files back into the documents
+    quotes    (chapter 12)  keep the code a document shows, but does not own, up to date
+    shelf     (chapter 13)  the books of one project, and commands over all of them
     adopt     (chapter 8)   a new document from files that have none
 ....
 

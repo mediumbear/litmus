@@ -1,0 +1,5 @@
+litmus map 1
+file	src/vm.zig	fa580ec77302b203f29128680d67a8575ae84f2fb7d0ae7c9610c628a61ddb96
+1	1	doc/vm/book.adoc	8	0	:file:
+2	1	doc/vm/book.adoc	17	4	dispatch
+3	2	doc/vm/book.adoc	10	0	:file:

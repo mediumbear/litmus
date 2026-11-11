@@ -1,0 +1,1 @@
+litmus shelf && litmus tangle && litmus where src/vm.zig:2 && litmus where samples/hello.zig:1 && litmus blocks -b guide && litmus quotes && litmus check -b vm -b guide && litmus tangle doc/vm/book.adoc

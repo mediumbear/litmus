@@ -72,6 +72,18 @@ Installs the review skill, the weave and the widget kit for the user.
 
 … documentsOk
 
+… Books and readShelf
+
+… pickBooks
+
+… forBook
+
+… booksAgree
+
+… forBooks
+
+… shelfCommand
+
 … tangleCommand
 
 … checkCommand
@@ -93,6 +105,8 @@ Installs the review skill, the weave and the widget kit for the user.
 … syncOnce
 
 … syncCommand
+
+… syncWith and syncAll
 
 … Seen
 
@@ -127,7 +141,7 @@ Installs the review skill, the weave and the widget kit for the user.
 … main
 ----
 
-The file imports every stage, since it is where they meet. Untangle, sync, watch, adopt, the marks of a diff, assemble and setup come last, and then the server of live pages (chapter 11), and quotes (chapter 12) with the scanner, which splits their files into lines.
+The file imports every stage, since it is where they meet. Untangle, sync, watch, adopt, the marks of a diff, assemble and setup come last, and then the server of live pages (chapter 11), quotes (chapter 12) with the scanner, which splits their files into lines, and the shelf (chapter 13).
 
 … header :file: main.zig
 [source,zig]
@@ -152,33 +166,37 @@ const assemble = @import("assemble.zig");
 const setup = @import("setup.zig");
 const live = @import("live.zig");
 const quote = @import("quote.zig");
+const shelf = @import("shelf.zig");
 const scan = @import("scan.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 ----
 
-The usage text is printed for any wrong command line, and lists the commands, `quotes` (Q9) among them, and the guide is embedded in the program with `@embedFile`, so that `litmus guide` always matches the version of Litmus in use.
+The usage text is printed for any wrong command line, and lists the commands, `quotes` (Q9) and `shelf` (K8) among them. It ends with the one rule that changes every command on a shelf (K3). The guide is embedded in the program with `@embedFile`, so that `litmus guide` always matches the version of Litmus in use.
 
 … usage :file: main.zig
 [source,zig]
 ----
 const usage =
-    \\Usage: litmus tangle [-o DIR] [--force] DOCUMENT...
-    \\       litmus check [-o DIR] DOCUMENT...
+    \\Usage: litmus tangle [-o DIR] [--force] [-b ID]... [DOCUMENT...]
+    \\       litmus check [-o DIR] [-b ID]... [DOCUMENT...]
     \\       litmus where [-o DIR] [DOCUMENT] FILE:LINE
     \\       litmus guide
-    \\       litmus init [-o DIR] DOCUMENT...
-    \\       litmus untangle [-o DIR] [-f FILE]... [--force] DOCUMENT...
-    \\       litmus sync [-o DIR] DOCUMENT...
-    \\       litmus watch [-o DIR] [--interval MS] [--live PAGES [--port PORT] [--weave COMMAND]] DOCUMENT...
+    \\       litmus init [-o DIR] [DOCUMENT...]
+    \\       litmus untangle [-o DIR] [-f FILE]... [--force] [-b ID]... [DOCUMENT...]
+    \\       litmus sync [-o DIR] [-b ID]... [DOCUMENT...]
+    \\       litmus watch [-o DIR] [--interval MS] [--live PAGES [--port PORT] [--weave COMMAND]] [-b ID]... [DOCUMENT...]
     \\       litmus selection [-o DIR]
-    \\       litmus style DOCUMENT...
-    \\       litmus blocks [--changed] DOCUMENT...
-    \\       litmus quotes DOCUMENT...
+    \\       litmus style [-b ID]... [DOCUMENT...]
+    \\       litmus blocks [--changed] [-b ID]... [DOCUMENT...]
+    \\       litmus quotes [-b ID]... [DOCUMENT...]
+    \\       litmus shelf
     \\       litmus assemble SKELETON TEMPLATE OUTPUT
     \\       litmus setup
     \\       litmus adopt [-o DIR] [--companion] [--style FILE] [--diff FILE] DOCUMENT PATH...
+    \\
+    \\With a litmus.shelf, a command given no documents acts on every book of the shelf.
     \\
 ;
 
@@ -200,7 +218,9 @@ const Context = struct {
 };
 ----
 
-The options are `-o DIR`, `--force` for tangle and untangle, and `-f FILE` for untangle (U8), `--interval MS` for watch (W3), with `--live PAGES`, `--port PORT` and `--weave COMMAND` for its live pages (E1, E2), `--companion`, `--style FILE` and `--diff FILE` for adopt (A8, A9), and `--changed` for blocks (B1). Each command says which of them it takes, in an `Allowed` value. Anything else that starts with a hyphen is an error, and the rest are the positional arguments: documents, or the `FILE:LINE` of `where`. `parseOptions` prints the problem itself and returns null, and the caller exits with 2.
+The options are `-o DIR`, `--force` for tangle and untangle, and `-f FILE` for untangle (U8), `--interval MS` for watch (W3), with `--live PAGES`, `--port PORT` and `--weave COMMAND` for its live pages (E1, E2), `--companion`, `--style FILE` and `--diff FILE` for adopt (A8, A9), `--changed` for blocks (B1), and `-b ID` for the commands that act on books (K3), which may be given more than once. Each command says which of them it takes, in an `Allowed` value. Anything else that starts with a hyphen is an error, and the rest are the positional arguments: documents, or the `FILE:LINE` of `where`. `parseOptions` prints the problem itself and returns null, and the caller exits with 2.
+
+Three fields are not read from the command line. `forBooks` (chapter 13) sets them when the command acts on a book: `book`, the book's id; `map_file`, the path of its map; and `whole_shelf`, which says that the command was given no books and no documents, and acts on every book.
 
 … Options :file: main.zig
 [source,zig]
@@ -224,10 +244,18 @@ const Options = struct {
     /// For blocks: only the blocks that mark changes (B1).
     changed: bool = false,
     positional: []const []const u8 = &.{},
+    /// The books picked with `-b` (K3).
+    books: []const []const u8 = &.{},
+    /// The book the command acts on, when it acts on a book of a shelf (K3), and the path
+    /// of the map in the folder that holds it (K4).
+    book: ?[]const u8 = null,
+    map_file: []const u8 = output.map_path,
+    /// Whether the command acts on the whole shelf, not on a book it was given (K3).
+    whole_shelf: bool = false,
 };
 
 /// Which options a command takes besides `-o DIR`.
-const Allowed = struct { force: bool = false, files: bool = false, interval: bool = false, adopt: bool = false, changed: bool = false, live: bool = false };
+const Allowed = struct { force: bool = false, files: bool = false, interval: bool = false, adopt: bool = false, changed: bool = false, live: bool = false, books: bool = false };
 
 /// Reads `-o DIR`, and `--force` and `-f FILE` when allowed. Prints the problem and returns
 /// null on a usage error.
@@ -235,6 +263,7 @@ fn parseOptions(ctx: Context, args: []const []const u8, allowed: Allowed) !?Opti
     var options: Options = .{};
     var positional: std.ArrayList([]const u8) = .empty;
     var files: std.ArrayList([]const u8) = .empty;
+    var books: std.ArrayList([]const u8) = .empty;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -288,6 +317,13 @@ fn parseOptions(ctx: Context, args: []const []const u8, allowed: Allowed) !?Opti
                 return null;
             }
             options.port = port;
+        } else if (allowed.books and std.mem.eql(u8, arg, "-b")) {
+            i += 1;
+            if (i == args.len) {
+                try ctx.err.writeAll("litmus: -b needs the id of a book\n");
+                return null;
+            }
+            try books.append(ctx.arena, args[i]);
         } else if (allowed.files and std.mem.eql(u8, arg, "-f")) {
             i += 1;
             if (i == args.len) {
@@ -304,6 +340,7 @@ fn parseOptions(ctx: Context, args: []const []const u8, allowed: Allowed) !?Opti
     }
     options.positional = positional.items;
     options.files = files.items;
+    options.books = books.items;
     return options;
 }
 ----
@@ -349,30 +386,31 @@ fn next(ctx: Context, comptime fmt: []const u8, args: anytype) !void {
 }
 ----
 
-A companion's map holds document lines, and a writer who writes prose, or moves blocks, moves them without changing any code. Then nothing needs carrying over, but the map is out of date, and `where` would answer with old lines. `refreshMap` rewrites it when it differs from what the documents give now, and does nothing otherwise. Untangle calls it when it finds nothing to carry over, and so does sync when everything is in sync (R2).
+A companion's map holds document lines, and a writer who writes prose, or moves blocks, moves them without changing any code. Then nothing needs carrying over, but the map is out of date, and `where` would answer with old lines. `refreshMap` rewrites it when it differs from what the documents give now, and does nothing otherwise. It writes the map at `map_file`, which differs for a book (K4). Untangle calls it when it finds nothing to carry over, and so does sync when everything is in sync (R2).
 
 … refreshMap :file: main.zig
 [source,zig]
 ----
 /// The map is rewritten when the documents moved without their code changing, such as when prose
 /// was written: it holds document lines (R2). Writes nothing if it is already right.
-fn refreshMap(ctx: Context, built: Built, map_dir: Io.Dir, old_text: ?[]const u8) !bool {
+fn refreshMap(ctx: Context, built: Built, map_dir: Io.Dir, map_file: []const u8, old_text: ?[]const u8) !bool {
     const new_map = try map.render(ctx.arena, built.docs, built.files);
     if (old_text) |old| if (std.mem.eql(u8, old, new_map)) return false;
-    try output.writeAtomic(ctx.io, map_dir, output.map_path, new_map, false);
+    try output.writeAtomic(ctx.io, map_dir, map_file, new_map, false);
     return true;
 }
 ----
 
-`mapDirPath` says where the map is: under the output directory, or for a companion beside its first document, so that nothing is ever written under the code it explains (R2).
+`mapDirPath` says where the map is: under the output directory, or for a companion beside its first document, so that nothing is ever written under the code it explains (R2). A companion that is a book of a shelf keeps its map in the current directory instead, at `.litmus/maps/ID` beside the other books' maps (K4).
 
 … mapDirPath :file: main.zig
 [source,zig]
 ----
 /// The directory that holds the map: `DIR`, or for a companion the directory of the first
-/// document (R2).
+/// document (R2), or the current directory for a companion that is a book of a shelf (K4).
 fn mapDirPath(options: Options, companion: bool) []const u8 {
     if (!companion) return options.out_dir;
+    if (options.book != null) return ".";
     return std.fs.path.dirname(options.positional[0]) orelse ".";
 }
 
@@ -435,15 +473,38 @@ fn documentsOk(ctx: Context, documents: []const []const u8) !bool {
 
 === The commands
 
+Most commands come in two parts. `tangleCommand` reads the options, and hands `forBooks` (chapter 13) the function that does the work for one set of documents, here `tangleWith`. `forBooks` runs it once, or once for each book of a shelf.
+
 `tangle` builds the set, makes the output directory, and writes. A companion is refused at once, since it must never write to the code it explains (R3). The report is printed after: each conflict (T6), each file written, and each file that is no longer tangled (T5). Files written are on standard output and problems on standard error. The exit code is 1 when a conflict or a damaged map stopped the tangle.
+
+One case is different: tangling the whole shelf, with no documents named, when one of the books is a companion. That is not a mistake, so the companion is passed over with a note, and the exit code is 0. Its map is brought up to date first if its code is the files' code, as sync would do, so that a later sync knows which side changed (K3, R2).
 
 … tangleCommand :file: main.zig
 [source,zig]
 ----
 fn tangleCommand(ctx: Context, args: []const []const u8) !u8 {
-    const options = (try parseOptions(ctx, args, .{ .force = true })) orelse return 2;
-    if (!try documentsOk(ctx, options.positional)) return 2;
+    const options = (try parseOptions(ctx, args, .{ .force = true, .books = true })) orelse return 2;
+    return forBooks(ctx, options, tangleWith);
+}
+
+fn tangleWith(ctx: Context, options: Options) !u8 {
     const built = (try build(ctx, options.positional)) orelse return 1;
+    if (built.companion and options.whole_shelf) {
+        // K3: tangling the shelf passes over a companion, and brings its map up to date
+        // when its code is the files' (R2), so that sync knows the direction later.
+        var dir = Io.Dir.cwd().openDir(ctx.io, options.out_dir, .{}) catch return 0;
+        defer dir.close(ctx.io);
+        const differences = try compare.compare(ctx.io, ctx.arena, dir, built.docs, built.files);
+        if (differences.len == 0) {
+            try Io.Dir.cwd().createDirPath(ctx.io, mapDirPath(options, true));
+            var map_dir = try Io.Dir.cwd().openDir(ctx.io, mapDirPath(options, true), .{});
+            defer map_dir.close(ctx.io);
+            const old = try output.readOrNull(ctx.io, ctx.arena, map_dir, options.map_file);
+            if (try refreshMap(ctx, built, map_dir, options.map_file, old)) try ctx.out.writeAll("updated the map\n");
+        }
+        try ctx.out.writeAll("a companion of the code: not tangled (R3)\n");
+        return 0;
+    }
     if (built.companion) {
         try ctx.err.writeAll("R3: the documents are a companion of the code, and never write to it\n");
         try next(ctx, "use litmus check to compare, and litmus untangle to take changes from the code", .{});
@@ -457,7 +518,7 @@ fn tangleCommand(ctx: Context, args: []const []const u8) !u8 {
 }
 ----
 
-The output directory is created if it is missing. The map's text is made from the runs, and handed to the writer of chapter 7 with the files.
+The output directory is created if it is missing. The map's text is made from the runs, and handed to the writer of chapter 7 with the files and the map's path.
 
 … tangle, write :file: main.zig
 [source,zig]
@@ -467,7 +528,7 @@ try cwd.createDirPath(ctx.io, options.out_dir);
 var dir = try cwd.openDir(ctx.io, options.out_dir, .{});
 defer dir.close(ctx.io);
 const map_text = try map.render(ctx.arena, built.docs, built.files);
-const outcome = try output.write(ctx.io, ctx.arena, dir, built.files, map_text, options.force);
+const outcome = try output.writeAt(ctx.io, ctx.arena, dir, built.files, map_text, options.force, options.map_file);
 ----
 
 What the writer reports is printed here, for the user to act on.
@@ -476,7 +537,7 @@ What the writer reports is printed here, for the user to act on.
 [source,zig]
 ----
 if (outcome.bad_map) |problem| {
-    try ctx.err.print("{s}: {s}; delete it, or tangle with --force\n", .{ output.map_path, problem });
+    try ctx.err.print("{s}: {s}; delete it, or tangle with --force\n", .{ options.map_file, problem });
     return 1;
 }
 for (outcome.conflicts) |path| {
@@ -486,14 +547,17 @@ for (outcome.written) |path| try ctx.out.print("wrote {s}\n", .{path});
 for (outcome.orphans) |path| try ctx.err.print("{s}: no longer tangled (T5); left in place\n", .{path});
 ----
 
-`check` builds the same set, and does not write anything. It compares each file with the one on disk, and prints each difference. Then it looks for every quote in its file, and reports each one that is stale (Q8). It exits with 1 if there is any difference or stale quote. The quoted files are read by `Quoted`, in chapter 12.
+`check` builds the same set, and does not write anything. Like tangle, it goes through `forBooks`. It compares each file with the one on disk, and prints each difference. Then it looks for every quote in its file, and reports each one that is stale (Q8). It exits with 1 if there is any difference or stale quote. The quoted files are read by `Quoted`, in chapter 12.
 
 … checkCommand :file: main.zig
 [source,zig]
 ----
 fn checkCommand(ctx: Context, args: []const []const u8) !u8 {
-    const options = (try parseOptions(ctx, args, .{})) orelse return 2;
-    if (!try documentsOk(ctx, options.positional)) return 2;
+    const options = (try parseOptions(ctx, args, .{ .books = true })) orelse return 2;
+    return forBooks(ctx, options, checkWith);
+}
+
+fn checkWith(ctx: Context, options: Options) !u8 {
     const built = (try build(ctx, options.positional)) orelse return 1;
 
     var dir = Io.Dir.cwd().openDir(ctx.io, options.out_dir, .{}) catch |e| {
@@ -517,6 +581,8 @@ fn checkCommand(ctx: Context, args: []const []const u8) !u8 {
 
 `where` reads the map. It needs no document, unless the map belongs to a companion, which keeps its map beside the document (R2): then the document is given too, before the target. The argument is `FILE:LINE`, split at the last colon, so a path may hold one.
 
+On a shelf, `where` with no document looks in every book's map, since a line could come from any book (K6). The books tangle different files (C15), so at most one map has the file, and the answer names the book: `ID: doc:line (excerpt)`. A map that is missing or cannot be read is passed over. When no book has the file, `where` goes on as without a shelf, and reads `.litmus/map`.
+
 … whereCommand :file: main.zig
 [source,zig]
 ----
@@ -527,6 +593,34 @@ fn whereCommand(ctx: Context, args: []const []const u8) !u8 {
         return 2;
     }
     … where, read the target
+
+    // K6: with a shelf and no document, every book's map is looked in.
+    if (options.positional.len == 1) {
+        if (try readShelf(ctx)) |books| {
+            if (!books.ok) return 1;
+            for (books.books) |book| {
+                const o = try forBook(ctx, options, book);
+                var diags = types.Diagnostics.init(ctx.arena);
+                var fs: DiskFs = .{ .io = ctx.io };
+                const set = try docset.load(ctx.arena, &fs, o.positional, &diags);
+                var dir = Io.Dir.cwd().openDir(ctx.io, mapDirPath(o, set.companion), .{}) catch continue;
+                defer dir.close(ctx.io);
+                const text = (output.readOrNull(ctx.io, ctx.arena, dir, o.map_file) catch null) orelse continue;
+                const parsed = map.read(ctx.arena, text) catch continue;
+                const file = parsed.find(path) orelse continue;
+                const at = map.findRun(file.runs, line) orelse {
+                    try ctx.err.print("{s}:{d}: no such line\n", .{ path, line });
+                    return 1;
+                };
+                const run = file.runs[at];
+                const excerpt = if (std.mem.eql(u8, run.excerpt, ":file:")) "file root" else run.excerpt;
+                try ctx.out.print("{s}: {s}:{d} ({s})\n", .{ book.id, run.doc, run.doc_line + (line - run.line), excerpt });
+                return 0;
+            }
+            try ctx.err.print("{s}: not a file that a book of the shelf tangles; their maps are in .litmus/maps\n", .{path});
+            return 1;
+        }
+    }
 
     … where, read the map
     … where, find the line
@@ -613,14 +707,17 @@ fn lines(n: u32) []const u8 {
 
 `untangle` carries the changes made in the tangled files back into the documents. The work is done by chapter 9, which plans the edits, applies them and checks the result. The command's part is to make sure it is safe, to do the writing, and to report.
 
-It begins like `check`: the document set is built, and the output directory is opened.
+It begins like `check`: `forBooks` runs it for each book, the document set is built, and the output directory is opened.
 
 … untangleCommand :file: main.zig
 [source,zig]
 ----
 fn untangleCommand(ctx: Context, args: []const []const u8) !u8 {
-    const options = (try parseOptions(ctx, args, .{ .force = true, .files = true })) orelse return 2;
-    if (!try documentsOk(ctx, options.positional)) return 2;
+    const options = (try parseOptions(ctx, args, .{ .force = true, .files = true, .books = true })) orelse return 2;
+    return forBooks(ctx, options, untangleWith);
+}
+
+fn untangleWith(ctx: Context, options: Options) !u8 {
     const built = (try build(ctx, options.positional)) orelse return 1;
 
     var dir = Io.Dir.cwd().openDir(ctx.io, options.out_dir, .{}) catch |e| {
@@ -662,7 +759,7 @@ fn untangleCommand(ctx: Context, args: []const []const u8) !u8 {
 }
 ----
 
-The map is read from where the set keeps it: under the output directory, or beside the first document of a companion (R2).
+The map is read from where the set keeps it: under the output directory, or beside the first document of a companion (R2), at the book's path on a shelf (K4).
 
 Untangle's base is the documents tangled in memory (U1). That is right only if the documents' code is what tangle last wrote. If it is not, the documents changed too, and the differences between the files and the base would partly be the documents' own edits, which untangle would take back. So the tangled text of every file is compared with the hash in the map, and any difference stops the command (U1, U7). Without a map nothing can be known, and that stops it too, unless the set tangles no file at all, as a document that only quotes does. `--force` skips this, for the writer who knows the documents did not change.
 
@@ -670,16 +767,16 @@ Untangle's base is the documents tangled in memory (U1). That is right only if t
 [source,zig]
 ----
 // U1, U7: the documents must not have changed since tangle wrote the files.
-const map_text = try output.readOrNull(ctx.io, ctx.arena, map_dir, output.map_path);
+const map_text = try output.readOrNull(ctx.io, ctx.arena, map_dir, options.map_file);
 const previous: ?map.Map = if (map_text) |text| map.read(ctx.arena, text) catch {
-    try ctx.err.print("the map ({s}) cannot be read; tangle first, or untangle with --force\n", .{output.map_path});
+    try ctx.err.print("the map ({s}) cannot be read; tangle first, or untangle with --force\n", .{options.map_file});
     try next(ctx, "run litmus tangle, or litmus untangle --force if the documents did not change", .{});
     return 1;
 } else null;
 if (!options.force) {
     // A set that tangles no file, such as one that only quotes, needs no map.
     if (previous == null and built.files.len > 0) {
-        try ctx.err.print("there is no map ({s}), so it is not known whether the documents or the files changed; run litmus tangle, or untangle with --force\n", .{output.map_path});
+        try ctx.err.print("there is no map ({s}), so it is not known whether the documents or the files changed; run litmus tangle, or untangle with --force\n", .{options.map_file});
         try next(ctx, "run litmus tangle, or litmus untangle --force if the documents did not change", .{});
         return 1;
     }
@@ -744,7 +841,7 @@ if (quotes.problems.items.len > 0) {
 }
 if (plan.edits.items.len == 0 and quotes.edits.items.len == 0) {
     try ctx.out.writeAll("nothing to untangle\n");
-    if (try refreshMap(ctx, built, map_dir, map_text)) try ctx.out.writeAll("updated the map\n");
+    if (try refreshMap(ctx, built, map_dir, options.map_file, map_text)) try ctx.out.writeAll("updated the map\n");
     try next(ctx, "nothing", .{});
     return 0;
 }
@@ -791,9 +888,9 @@ const after = (try build(ctx, options.positional)) orelse return 1;
 const new_map = try map.render(ctx.arena, after.docs, after.files);
 if (built.companion) {
     // R2: a companion writes its map, and nothing under DIR.
-    try output.writeAtomic(ctx.io, map_dir, output.map_path, new_map, false);
+    try output.writeAtomic(ctx.io, map_dir, options.map_file, new_map, false);
 } else {
-    const outcome = try output.write(ctx.io, ctx.arena, dir, after.files, new_map, options.force);
+    const outcome = try output.writeAt(ctx.io, ctx.arena, dir, after.files, new_map, options.force, options.map_file);
     if (outcome.conflicts.len > 0 or outcome.bad_map != null) {
         try ctx.err.writeAll("litmus: the map could not be updated\n");
         return 1;
@@ -838,7 +935,7 @@ for (plan.placements.items) |p| {
 }
 ----
 
-`syncOnce` is one run of sync. It reads the map from where the set keeps it (R2), brings it up to date when everything is in sync, and a companion whose code changed in the document is not tangled: it says so, shows the differences, and says to undo them or to take the code's version (R5). It decides which way to go, as the spec's U7 says, and then runs `untangle` or `tangle` itself, with the same arguments. The decision is made by `sync.zig`, which compares hashes. This function gathers them. Quotes come after: when the files are in sync, or once tangle has written them, a stale quote is refreshed by running untangle, which then has nothing but quotes to do (Q5). It gives back an exit code and the list of files that a watcher has to look at: the documents of the set, the tangled files, and the quoted files (W2).
+`syncOnce` is one run of sync, for one set of documents. It reads the map from where the set keeps it (R2), or the book's map (K4), brings it up to date when everything is in sync, and a companion whose code changed in the document is not tangled: it says so, shows the differences, and says to undo them or to take the code's version (R5). It decides which way to go, as the spec's U7 says, and then runs `untangle` or `tangle` itself, with the same options. The decision is made by `sync.zig`, which compares hashes. This function gathers them. Quotes come after: when the files are in sync, or once tangle has written them, a stale quote is refreshed by running untangle, which then has nothing but quotes to do (Q5). It gives back an exit code and the list of files that a watcher has to look at: the documents of the set, the tangled files, and the quoted files (W2).
 
 … syncOnce :file: main.zig
 [source,zig]
@@ -849,8 +946,8 @@ const SyncResult = struct {
     watched: []const []const u8 = &.{},
 };
 
-/// One run of sync (U7). `args` are the arguments of the command, which tangle and untangle read again.
-fn syncOnce(ctx: Context, options: Options, args: []const []const u8) !SyncResult {
+/// One run of sync (U7), which runs tangle or untangle with the same options.
+fn syncOnce(ctx: Context, options: Options) !SyncResult {
     var found: []const types.Document = &.{};
     const built = (try buildInto(ctx, options.positional, &found)) orelse {
         return .{ .code = 1, .watched = try watchedPaths(ctx, options, found, &.{}, &.{}) };
@@ -867,7 +964,7 @@ fn syncOnce(ctx: Context, options: Options, args: []const []const u8) !SyncResul
         return .{ .code = 1, .watched = watched };
     };
     defer map_dir.close(ctx.io);
-    const map_text = try output.readOrNull(ctx.io, ctx.arena, map_dir, output.map_path);
+    const map_text = try output.readOrNull(ctx.io, ctx.arena, map_dir, options.map_file);
     const previous: ?map.Map = if (map_text) |text| map.read(ctx.arena, text) catch null else null;
 
     … sync, the state of each file
@@ -876,16 +973,16 @@ fn syncOnce(ctx: Context, options: Options, args: []const []const u8) !SyncResul
             // Q5: the files are in sync, and the quotes may still have to follow theirs.
             if (try quotesStale(ctx, built.quotes)) {
                 try ctx.out.writeAll("in sync, and quotes are stale: untangling\n");
-                return .{ .code = try untangleCommand(ctx, args), .watched = watched };
+                return .{ .code = try untangleWith(ctx, options), .watched = watched };
             }
             try ctx.out.writeAll("in sync\n");
-            if (try refreshMap(ctx, built, map_dir, map_text)) try ctx.out.writeAll("updated the map\n");
+            if (try refreshMap(ctx, built, map_dir, options.map_file, map_text)) try ctx.out.writeAll("updated the map\n");
             try next(ctx, "nothing", .{});
             return .{ .code = 0, .watched = watched };
         },
         .untangle => {
             try ctx.out.writeAll("the files changed: untangling\n");
-            return .{ .code = try untangleCommand(ctx, args), .watched = watched };
+            return .{ .code = try untangleWith(ctx, options), .watched = watched };
         },
         .tangle => {
             if (built.companion) {
@@ -897,11 +994,11 @@ fn syncOnce(ctx: Context, options: Options, args: []const []const u8) !SyncResul
                 return .{ .code = 1, .watched = watched };
             }
             try ctx.out.writeAll("the documents changed: tangling\n");
-            const code = try tangleCommand(ctx, args);
+            const code = try tangleWith(ctx, options);
             // Q5: then the quotes, which tangle never reads.
             if (code == 0 and try quotesStale(ctx, built.quotes)) {
                 try ctx.out.writeAll("quotes are stale: untangling\n");
-                return .{ .code = try untangleCommand(ctx, args), .watched = watched };
+                return .{ .code = try untangleWith(ctx, options), .watched = watched };
             }
             if (code == 0) try next(ctx, "nothing; the files follow the documents", .{});
             return .{ .code = code, .watched = watched };
@@ -949,15 +1046,14 @@ When both sides changed, or the direction is not known, nothing is done. Every o
 },
 ----
 
-`syncCommand` is then short: it reads the options and makes one run. The reason for the split is the next command.
+`syncCommand` is then short: it reads the options and makes one run for each book, through `forBooks`. The reason for the split is the next command, which needs the files to watch as well as the exit code.
 
 … syncCommand :file: main.zig
 [source,zig]
 ----
 fn syncCommand(ctx: Context, args: []const []const u8) !u8 {
-    const options = (try parseOptions(ctx, args, .{})) orelse return 2;
-    if (!try documentsOk(ctx, options.positional)) return 2;
-    return (try syncOnce(ctx, options, args)).code;
+    const options = (try parseOptions(ctx, args, .{ .books = true })) orelse return 2;
+    return forBooks(ctx, options, syncWith);
 }
 ----
 
@@ -1023,14 +1119,16 @@ fn seconds(io: Io, since: Io.Timestamp) f64 {
 }
 ----
 
-The command reads the options like the others, starts serving the pages if `--live` names them (E1, chapter 11), and makes the debounce with the interval as the quiet time.
+The command reads the options like the others. On a shelf it may be given no documents, and then it watches every book (K7), so `documentsOk` is only asked when there is no shelf. It starts serving the pages if `--live` names them (E1, chapter 11), and makes the debounce with the interval as the quiet time.
 
 … watchCommand :file: main.zig
 [source,zig]
 ----
 fn watchCommand(ctx: Context, args: []const []const u8) !u8 {
-    const options = (try parseOptions(ctx, args, .{ .interval = true, .live = true })) orelse return 2;
-    if (!try documentsOk(ctx, options.positional)) return 2;
+    const options = (try parseOptions(ctx, args, .{ .interval = true, .live = true, .books = true })) orelse return 2;
+    // K7: with a shelf, watch may be given no documents.
+    const has_shelf = if (Io.Dir.cwd().statFile(ctx.io, shelf.file_name, .{})) |_| true else |_| false;
+    if (!has_shelf and !try documentsOk(ctx, options.positional)) return 2;
     … watch, the arguments for the other commands
     const server = if (options.live) |pages| (try startLive(ctx, options, pages)) orelse return 1 else null;
     const started = Io.Timestamp.now(ctx.io, .awake);
@@ -1048,7 +1146,7 @@ fn watchCommand(ctx: Context, args: []const []const u8) !u8 {
 }
 ----
 
-Untangle and tangle read the command's arguments again, since they are commands of their own, and they do not know watch's own options. So the arguments are copied without them and their values. `--weave` means nothing without `--live`, so it is an error alone.
+Sync is given watch's options as they are, since `tangleWith` and `untangleWith` take options, not arguments, and ignore the ones that are only watch's. `--weave` means nothing without `--live`, so it is an error alone.
 
 … watch, the arguments for the other commands :file: main.zig
 [source,zig]
@@ -1056,19 +1154,6 @@ Untangle and tangle read the command's arguments again, since they are commands 
 if (options.live == null and options.weave != null) {
     try ctx.err.writeAll("litmus: --weave is for --live\n");
     return 2;
-}
-// Tangle and untangle read the arguments again, and do not know watch's own options.
-const own = [_][]const u8{ "--interval", "--live", "--port", "--weave" };
-var inner: std.ArrayList([]const u8) = .empty;
-var skip = false;
-for (args) |arg| {
-    if (skip) {
-        skip = false;
-    } else if (for (own) |o| {
-        if (std.mem.eql(u8, arg, o)) break true;
-    } else false) {
-        skip = true;
-    } else try inner.append(ctx.arena, arg);
 }
 ----
 
@@ -1084,7 +1169,7 @@ A run: the arguments are the same, the memory is new. Each run gets an arena tha
     var run_ctx = ctx;
     run_ctx.arena = run_arena.allocator();
     try ctx.out.print("[{d:.1}s] {s}\n", .{ seconds(ctx.io, started), reason });
-    const result = syncOnce(run_ctx, options, inner.items) catch |e| blk: {
+    const result = syncAll(run_ctx, options) catch |e| blk: {
         try ctx.err.print("litmus: {s}\n", .{@errorName(e)});
         break :blk SyncResult{ .code = 1 };
     };
@@ -1544,15 +1629,18 @@ if (options.style) |style| {
 }
 ----
 
-`style` prints the style file that applies to each document of the set, following includes (L10). An agent runs it before it writes prose for a document. Problems are printed after the list, so a missing style file (C12) is seen at once.
+`style` prints the style file that applies to each document of the set, following includes (L10). An agent runs it before it writes prose for a document. Problems are printed after the list, so a missing style file (C12) is seen at once. On a shelf with no documents, it prints the styles of every book (K3).
 
 … styleCommand :file: main.zig
 [source,zig]
 ----
 /// L10: the style file of each document of the set.
 fn styleCommand(ctx: Context, args: []const []const u8) !u8 {
-    const options = (try parseOptions(ctx, args, .{})) orelse return 2;
-    if (!try documentsOk(ctx, options.positional)) return 2;
+    const options = (try parseOptions(ctx, args, .{ .books = true })) orelse return 2;
+    return forBooks(ctx, options, styleWith);
+}
+
+fn styleWith(ctx: Context, options: Options) !u8 {
     var diags = types.Diagnostics.init(ctx.arena);
     var fs: DiskFs = .{ .io = ctx.io };
     const set = try docset.load(ctx.arena, &fs, options.positional, &diags);
@@ -1563,15 +1651,18 @@ fn styleCommand(ctx: Context, args: []const []const u8) !u8 {
 }
 ----
 
-`blocks` lists the blocks of a document set, one line each, so that a writer can learn the names it needs, and where the changes are, without reading the documents (B1). It only loads the set: it needs neither the code nor a set whose excerpts resolve, since it is meant for documents being written (B2). The marks come from `marks.zig`. Quotes are listed among the blocks, in reading order, with `(quote)` for a name and their path from the current directory. They mark no changes, so `--changed` leaves them out.
+`blocks` lists the blocks of a document set, one line each, so that a writer can learn the names it needs, and where the changes are, without reading the documents (B1). It only loads the set: it needs neither the code nor a set whose excerpts resolve, since it is meant for documents being written (B2). The marks come from `marks.zig`. Like the other commands that act on documents, it lists every book of a shelf when it is given none (K3). Quotes are listed among the blocks, in reading order, with `(quote)` for a name and their path from the current directory. They mark no changes, so `--changed` leaves them out.
 
 … blocksCommand :file: main.zig
 [source,zig]
 ----
 /// B1, B2: one line per labeled block, for a writer who has not read the documents.
 fn blocksCommand(ctx: Context, args: []const []const u8) !u8 {
-    const options = (try parseOptions(ctx, args, .{ .changed = true })) orelse return 2;
-    if (!try documentsOk(ctx, options.positional)) return 2;
+    const options = (try parseOptions(ctx, args, .{ .changed = true, .books = true })) orelse return 2;
+    return forBooks(ctx, options, blocksWith);
+}
+
+fn blocksWith(ctx: Context, options: Options) !u8 {
     var diags = types.Diagnostics.init(ctx.arena);
     var fs: DiskFs = .{ .io = ctx.io };
     const set = try docset.load(ctx.arena, &fs, options.positional, &diags);
@@ -3578,7 +3669,7 @@ fn initCommand(ctx: Context, exe: []const u8, args: []const []const u8) !u8 {
 }
 ----
 
-Last, `main`. It makes the two output streams, parses the first argument, and runs the command.
+Last, `main`. It makes the two output streams, parses the first argument, and runs the command. `shelf` (K8) is the last command added.
 
 … main :file: main.zig
 [source,zig]
@@ -3635,6 +3726,7 @@ const code = run: {
     if (std.mem.eql(u8, command, "adopt")) break :run adoptCommand(ctx, rest);
     if (std.mem.eql(u8, command, "blocks")) break :run blocksCommand(ctx, rest);
     if (std.mem.eql(u8, command, "quotes")) break :run quotesCommand(ctx, rest);
+    if (std.mem.eql(u8, command, "shelf")) break :run shelfCommand(ctx, rest);
     if (std.mem.eql(u8, command, "assemble")) break :run assembleCommand(ctx, rest);
     if (std.mem.eql(u8, command, "setup")) break :run setupCommand(ctx, init.environ_map, rest);
     if (std.mem.eql(u8, command, "guide")) {

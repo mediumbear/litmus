@@ -1,0 +1,19 @@
+= A Programmer's Guide
+
+A program starts the machine:
+
+… :quote: ../../src/vm.zig
+[source,zig]
+----
+pub fn run() void {
+    step();
+}
+----
+
+… :file: samples/hello.zig
+[source,zig]
+----
+pub fn main() void {
+    vm.run();
+}
+----

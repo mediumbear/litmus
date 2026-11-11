@@ -1,0 +1,6 @@
+ok        doc/ok.adoc
+bad!      doc/x.adoc
+lonely
+ok        doc/again.adoc
+gone      doc/gone.adoc
+notes     doc/notes.txt
