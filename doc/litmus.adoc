@@ -534,7 +534,7 @@ Asciidoctor with a small extension, `doc/litmus-weave.rb`. A document command be
 
 *Rule V7.* A quote shows as its block, with a label that names its path. An elision shows as its line, `…` and its text, set apart from the code. In a shelf, the label of a fresh quote of a file that a book tangles also says `from TITLE`, a link to the block its first line comes from, as `litmus quotes` gives it (Q9).
 
-*Rule V8.* In a shelf, the link `book:ID[text]` goes to the main page of book `ID`, and `book:ID#ANCHOR[text]` to the anchor in its pages, on whichever page holds it (V2). Each book's pages go to the folder `ID` beside the shelf page, the page of a document that sets the attribute `litmus-shelf`. Where that page has the line `litmus-shelf::[]`, the weave lists the books, each with its title, as a link to its main page.
+*Rule V8.* In a shelf, the link `+book:ID[text]+` goes to the main page of book `ID`, and `+book:ID#ANCHOR[text]+` to the anchor in its pages, on whichever page holds it (V2). Each book's pages go to the folder `ID` beside the shelf page, the page of a document that sets the attribute `litmus-shelf`. Where that page has the line `litmus-shelf::[]`, the weave lists the books, each with its title, as a link to its main page.
 
 == Markdown
 

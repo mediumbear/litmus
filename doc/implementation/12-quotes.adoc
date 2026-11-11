@@ -839,7 +839,7 @@ fn needsProse(blocks: usize, quotes: usize) []const u8 {
 }
 ----
 
-`litmus quotes` prints one line per quote: where it is, where it starts in its file, and whether it is fresh (Q9).
+`litmus quotes` prints one line per quote: where it is, where it starts in its file, and whether it is fresh (Q9). In a shelf, a fresh quote of a file that a book tangles also says where its first line comes from: the book, the document line and the excerpt, which the weave turns into a link (V7). The maps are loaded once for the whole command, by `bookMaps` of chapter 13.
 
 … quotesCommand :file: main.zig
 [source,zig]
@@ -858,11 +858,19 @@ fn quotesWith(ctx: Context, options: Options) !u8 {
         try printDiagnostics(ctx, &diags, set.docs);
         return 1;
     }
+    // Q9: in a shelf, a fresh quote names the book its first line comes from.
+    const maps: []const BookMap = if (try readShelfQuietly(ctx)) |books| try bookMaps(ctx, options, books) else &.{};
     var quoted: Quoted = .{};
     for (set.quotes) |q| {
         const doc = set.docs[q.doc].path;
         if (try quoted.find(ctx, q)) |found| {
-            try ctx.out.print("{s}:{d}  {s}:{d}  fresh\n", .{ doc, q.line, q.path, found.starts[0] + 1 });
+            const start = found.starts[0] + 1;
+            try ctx.out.print("{s}:{d}  {s}:{d}  fresh", .{ doc, q.line, q.path, start });
+            if (fromDir(options.out_dir, q.path)) |in_dir| switch (lineInBooks(maps, in_dir, start)) {
+                .at => |at| try ctx.out.print("  from {s} {s}:{d} ({s})", .{ at.book, at.doc, at.line, at.excerpt }),
+                .no_line, .none => {},
+            };
+            try ctx.out.writeAll("\n");
         } else {
             try ctx.out.print("{s}:{d}  {s}:-  stale\n", .{ doc, q.line, q.path });
         }

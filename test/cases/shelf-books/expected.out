@@ -14,7 +14,7 @@ doc/guide/book.adoc:5  src/vm.zig  (quote)  3 lines
 doc/guide/book.adoc:13  samples/hello.zig  (file root)  3 lines
 book vm
 book guide
-doc/guide/book.adoc:5  src/vm.zig:1  fresh
+doc/guide/book.adoc:5  src/vm.zig:1  fresh  from vm doc/vm/book.adoc:8 (file root)
 book notes
 book vm
 book guide

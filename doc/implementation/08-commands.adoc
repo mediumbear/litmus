@@ -128,6 +128,12 @@ Installs the review skill, the weave and the widget kit for the user.
 
 … blocksCommand
 
+… readShelfQuietly and fromDir
+
+… bookMaps
+
+… lineInBooks
+
 … quotesCommand
 
 … assembleCommand
@@ -598,24 +604,16 @@ fn whereCommand(ctx: Context, args: []const []const u8) !u8 {
     if (options.positional.len == 1) {
         if (try readShelf(ctx)) |books| {
             if (!books.ok) return 1;
-            for (books.books) |book| {
-                const o = try forBook(ctx, options, book);
-                var diags = types.Diagnostics.init(ctx.arena);
-                var fs: DiskFs = .{ .io = ctx.io };
-                const set = try docset.load(ctx.arena, &fs, o.positional, &diags);
-                var dir = Io.Dir.cwd().openDir(ctx.io, mapDirPath(o, set.companion), .{}) catch continue;
-                defer dir.close(ctx.io);
-                const text = (output.readOrNull(ctx.io, ctx.arena, dir, o.map_file) catch null) orelse continue;
-                const parsed = map.read(ctx.arena, text) catch continue;
-                const file = parsed.find(path) orelse continue;
-                const at = map.findRun(file.runs, line) orelse {
+            switch (lineInBooks(try bookMaps(ctx, options, books.books), path, line)) {
+                .at => |at| {
+                    try ctx.out.print("{s}: {s}:{d} ({s})\n", .{ at.book, at.doc, at.line, at.excerpt });
+                    return 0;
+                },
+                .no_line => {
                     try ctx.err.print("{s}:{d}: no such line\n", .{ path, line });
                     return 1;
-                };
-                const run = file.runs[at];
-                const excerpt = if (std.mem.eql(u8, run.excerpt, ":file:")) "file root" else run.excerpt;
-                try ctx.out.print("{s}: {s}:{d} ({s})\n", .{ book.id, run.doc, run.doc_line + (line - run.line), excerpt });
-                return 0;
+                },
+                .none => {},
             }
             try ctx.err.print("{s}: not a file that a book of the shelf tangles; their maps are in .litmus/maps\n", .{path});
             return 1;

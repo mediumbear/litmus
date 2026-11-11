@@ -561,24 +561,16 @@ fn whereCommand(ctx: Context, args: []const []const u8) !u8 {
     if (options.positional.len == 1) {
         if (try readShelf(ctx)) |books| {
             if (!books.ok) return 1;
-            for (books.books) |book| {
-                const o = try forBook(ctx, options, book);
-                var diags = types.Diagnostics.init(ctx.arena);
-                var fs: DiskFs = .{ .io = ctx.io };
-                const set = try docset.load(ctx.arena, &fs, o.positional, &diags);
-                var dir = Io.Dir.cwd().openDir(ctx.io, mapDirPath(o, set.companion), .{}) catch continue;
-                defer dir.close(ctx.io);
-                const text = (output.readOrNull(ctx.io, ctx.arena, dir, o.map_file) catch null) orelse continue;
-                const parsed = map.read(ctx.arena, text) catch continue;
-                const file = parsed.find(path) orelse continue;
-                const at = map.findRun(file.runs, line) orelse {
+            switch (lineInBooks(try bookMaps(ctx, options, books.books), path, line)) {
+                .at => |at| {
+                    try ctx.out.print("{s}: {s}:{d} ({s})\n", .{ at.book, at.doc, at.line, at.excerpt });
+                    return 0;
+                },
+                .no_line => {
                     try ctx.err.print("{s}:{d}: no such line\n", .{ path, line });
                     return 1;
-                };
-                const run = file.runs[at];
-                const excerpt = if (std.mem.eql(u8, run.excerpt, ":file:")) "file root" else run.excerpt;
-                try ctx.out.print("{s}: {s}:{d} ({s})\n", .{ book.id, run.doc, run.doc_line + (line - run.line), excerpt });
-                return 0;
+                },
+                .none => {},
             }
             try ctx.err.print("{s}: not a file that a book of the shelf tangles; their maps are in .litmus/maps\n", .{path});
             return 1;
@@ -1321,6 +1313,62 @@ fn blocksWith(ctx: Context, options: Options) !u8 {
     return 0;
 }
 
+/// The books of the shelf, without printing its problems, which the command that reads it
+/// first has printed. Null without a shelf, or with one that has problems.
+fn readShelfQuietly(ctx: Context) !?[]const shelf.Book {
+    const text = (output.readOrNull(ctx.io, ctx.arena, Io.Dir.cwd(), shelf.file_name) catch null) orelse return null;
+    const parsed = try shelf.parse(ctx.arena, text);
+    if (parsed.problems.len > 0) return null;
+    return parsed.books;
+}
+
+/// A path from the current directory as a path from `DIR`, as maps have it, or null when it
+/// is not under `DIR`.
+fn fromDir(dir: []const u8, path: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, dir, ".") or dir.len == 0) return path;
+    const d = std.mem.trimEnd(u8, dir, "/");
+    if (path.len > d.len and std.mem.startsWith(u8, path, d) and path[d.len] == '/') return path[d.len + 1 ..];
+    return null;
+}
+
+/// A book's map, if it has one that can be read.
+const BookMap = struct { id: []const u8, map: ?map.Map };
+
+/// K4: the map of each book, from where the book keeps it.
+fn bookMaps(ctx: Context, options: Options, books: []const shelf.Book) ![]const BookMap {
+    const maps = try ctx.arena.alloc(BookMap, books.len);
+    for (books, maps) |book, *bm| {
+        bm.* = .{ .id = book.id, .map = null };
+        const o = try forBook(ctx, options, book);
+        var diags = types.Diagnostics.init(ctx.arena);
+        var fs: DiskFs = .{ .io = ctx.io };
+        const set = try docset.load(ctx.arena, &fs, o.positional, &diags);
+        var dir = Io.Dir.cwd().openDir(ctx.io, mapDirPath(o, set.companion), .{}) catch continue;
+        defer dir.close(ctx.io);
+        const text = (output.readOrNull(ctx.io, ctx.arena, dir, o.map_file) catch null) orelse continue;
+        bm.map = map.read(ctx.arena, text) catch null;
+    }
+    return maps;
+}
+
+/// Where a line of a tangled file came from, and in which book.
+const BookLine = struct { book: []const u8, doc: []const u8, line: u32, excerpt: []const u8 };
+const InBooks = union(enum) { none, no_line, at: BookLine };
+
+/// K6, Q9: looks for the line in the books' maps. The books tangle different files (C15),
+/// so at most one has the file. `path` is from `DIR`, as the maps have it.
+fn lineInBooks(maps: []const BookMap, path: []const u8, line: u32) InBooks {
+    for (maps) |bm| {
+        const m = bm.map orelse continue;
+        const file = m.find(path) orelse continue;
+        const at = map.findRun(file.runs, line) orelse return .no_line;
+        const run = file.runs[at];
+        const excerpt = if (std.mem.eql(u8, run.excerpt, ":file:")) "file root" else run.excerpt;
+        return .{ .at = .{ .book = bm.id, .doc = run.doc, .line = run.doc_line + (line - run.line), .excerpt = excerpt } };
+    }
+    return .none;
+}
+
 /// Q9: each quote, where it starts in its file, and whether it is fresh.
 fn quotesCommand(ctx: Context, args: []const []const u8) !u8 {
     const options = (try parseOptions(ctx, args, .{ .books = true })) orelse return 2;
@@ -1335,11 +1383,19 @@ fn quotesWith(ctx: Context, options: Options) !u8 {
         try printDiagnostics(ctx, &diags, set.docs);
         return 1;
     }
+    // Q9: in a shelf, a fresh quote names the book its first line comes from.
+    const maps: []const BookMap = if (try readShelfQuietly(ctx)) |books| try bookMaps(ctx, options, books) else &.{};
     var quoted: Quoted = .{};
     for (set.quotes) |q| {
         const doc = set.docs[q.doc].path;
         if (try quoted.find(ctx, q)) |found| {
-            try ctx.out.print("{s}:{d}  {s}:{d}  fresh\n", .{ doc, q.line, q.path, found.starts[0] + 1 });
+            const start = found.starts[0] + 1;
+            try ctx.out.print("{s}:{d}  {s}:{d}  fresh", .{ doc, q.line, q.path, start });
+            if (fromDir(options.out_dir, q.path)) |in_dir| switch (lineInBooks(maps, in_dir, start)) {
+                .at => |at| try ctx.out.print("  from {s} {s}:{d} ({s})", .{ at.book, at.doc, at.line, at.excerpt }),
+                .no_line, .none => {},
+            };
+            try ctx.out.writeAll("\n");
         } else {
             try ctx.out.print("{s}:{d}  {s}:-  stale\n", .{ doc, q.line, q.path });
         }
