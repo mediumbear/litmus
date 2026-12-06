@@ -6,6 +6,7 @@ tangle to. AGENTS.md gives this project's commands for tangle and check.
 
 Finding your way
 - .litmus/map lists every tangled file: each line starting with "file" names one.
+  A project with a litmus.shelf has a map for each book, in .litmus/maps/.
 - `litmus where FILE:LINE` prints the document line, and the excerpt, that a line
   of a tangled file came from. It works for lines in compiler errors too.
 - A document labels each block of code with the file it lands in:
@@ -31,8 +32,20 @@ the style file it names. Every `next:` line that Litmus prints says what to do.
 If `litmus watch` is running in this project, it does step 2 by itself whenever a
 file is saved. Read its output: it still lists the blocks that need prose.
 
+Books and quotes
+- A litmus.shelf names the books of a project: an id and a main document on each
+  line. `litmus shelf` lists them. Each book owns its own files, and no file is
+  tangled by two books. Any command given no documents acts on every book, and
+  `-b ID` picks one.
+- A block labeled `… :quote: path` shows lines of a file that the document does
+  not tangle, such as another book's code. Never edit a quote to change the
+  code: change the file, and untangle brings the quote up to date. A line `…`
+  inside a quote stands for lines it leaves out.
+- To show code that another book owns, quote it; never copy it into a labeled
+  block. `litmus quotes DOCUMENT` lists the quotes and where each starts.
+
 Never
-- edit .litmus/map;
+- edit .litmus/map or .litmus/maps;
 - run `litmus tangle --force` or `litmus untangle --force` unless the user asks:
   they skip the protection of edits;
 - start a line of code with `…` (U+2026);

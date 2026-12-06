@@ -17,6 +17,8 @@ One file holds the loader and the two small functions that deal with paths.
 
 … Set
 
+… Listed
+
 … formatOf
 
 … joinPath
@@ -48,7 +50,7 @@ const Block = types.Block;
 const Diagnostics = types.Diagnostics;
 ----
 
-The result is the list of documents, in the order they were first read, the list of all labeled blocks, in reading order, and whether the set is a companion of its code (R1). The block list is already merged across documents, so the next stages never look at a document's include structure again.
+The result is the list of documents, in the order they were first read, the list of all labeled blocks, in reading order, and whether the set is a companion of its code (R1). The block list is already merged across documents, so the next stages never look at a document's include structure again. The quotes (Q1) come in a list of their own, also in reading order, since tangle must never see them. `litmus blocks` lists both, so `listed` keeps the two together in reading order as well.
 
 … Set :file: docset.zig
 [source,zig]
@@ -61,7 +63,20 @@ pub const Set = struct {
     blocks: []const Block,
     /// Whether any document of the set is a companion (R1).
     companion: bool = false,
+    /// Every quote of the set in reading order (Q1), with its path joined to its document's.
+    quotes: []const types.Quote = &.{},
+    /// The labeled blocks and the quotes together, in reading order, for `litmus blocks` (B1).
+    listed: []const Listed = &.{},
 };
+----
+
+An entry of `listed` is a labeled block or a quote, by its index in the set's lists.
+
+… Listed :file: docset.zig
+[source,zig]
+----
+/// A labeled block or a quote, by its index in the set's `blocks` or `quotes`.
+pub const Listed = union(enum) { block: u32, quote: u32 };
 ----
 
 A document's format comes from its extension. The program checks this for the documents on the command line before it does any work, since an unknown extension there is a usage error. For an include it is C10.
@@ -114,7 +129,7 @@ fn dirOf(path: []const u8) []const u8 {
 
 === Visiting a document
 
-`Loader` does the work: it visits one document, reads and parses it, and then visits its includes where they stand. The set of paths seen so far says whether a document is already in the set, and whether it is still being read, which makes it an include of itself. The style files that were found to exist are remembered, so each is looked for once. `visit` takes the style a document inherits from the one that includes it.
+`Loader` does the work: it visits one document, reads and parses it, and then visits its includes where they stand. The set of paths seen so far says whether a document is already in the set, and whether it is still being read, which makes it an include of itself. The style files that were found to exist are remembered, so each is looked for once. `visit` takes the style a document inherits from the one that includes it. The quotes, and the list of blocks and quotes together, are gathered as the blocks are.
 
 … Loader :file: docset.zig
 [source,zig]
@@ -126,6 +141,8 @@ const Loader = struct {
     diags: *Diagnostics,
     docs: std.ArrayList(Document) = .empty,
     blocks: std.ArrayList(Block) = .empty,
+    quotes: std.ArrayList(types.Quote) = .empty,
+    listed: std.ArrayList(Listed) = .empty,
     /// The documents of the set by path, with whether they are still being read.
     seen: std.StringHashMapUnmanaged(Seen) = .empty,
     /// The style files already found to exist (C12).
@@ -190,19 +207,33 @@ if (text == null) {
 }
 ----
 
-Finally the document is parsed. Its style is settled first, since its includes inherit it, and then its blocks and its includes are merged by line number. Blocks and includes are each in order, so this is one pass: whichever comes first in the document goes first. An include is followed at once, depth first, which is what puts the included blocks at the right place.
+Finally the document is parsed. Its style is settled first, since its includes inherit it, and then its blocks, its quotes and its includes are merged by line number. Each of the three is in order, so this is one pass: whichever comes first in the document goes first. A quote's path is joined to the document's directory on the way, like an include's (Q1), so that later stages read the file from the current directory. An include is followed at once, depth first, which is what puts the included blocks at the right place.
 
 … visit, merge blocks and includes :file: docset.zig
 [source,zig]
 ----
 const parsed = try parse.parse(self.arena, index, self.docs.items[index], self.diags);
 … visit, the style and the companion mark
+// Blocks, quotes and includes, in the order of the document.
 var b: usize = 0;
+var q: usize = 0;
 var i: usize = 0;
-while (b < parsed.blocks.len or i < parsed.includes.len) {
-    if (i == parsed.includes.len or (b < parsed.blocks.len and parsed.blocks[b].first_line < parsed.includes[i].line)) {
+const end = std.math.maxInt(u32);
+while (b < parsed.blocks.len or q < parsed.quotes.len or i < parsed.includes.len) {
+    const block_at = if (b < parsed.blocks.len) parsed.blocks[b].first_line else end;
+    const quote_at = if (q < parsed.quotes.len) parsed.quotes[q].first_line else end;
+    const include_at = if (i < parsed.includes.len) parsed.includes[i].line else end;
+    if (block_at < quote_at and block_at < include_at) {
+        try self.listed.append(self.arena, .{ .block = @intCast(self.blocks.items.len) });
         try self.blocks.append(self.arena, parsed.blocks[b]);
         b += 1;
+    } else if (quote_at < include_at) {
+        // Q1: the path is relative to the document, like an include.
+        var quote = parsed.quotes[q];
+        quote.path = try joinPath(self.arena, self.docs.items[index].dir, quote.written);
+        try self.listed.append(self.arena, .{ .quote = @intCast(self.quotes.items.len) });
+        try self.quotes.append(self.arena, quote);
+        q += 1;
     } else {
         const include = parsed.includes[i];
         i += 1;
@@ -249,13 +280,13 @@ pub fn load(arena: Allocator, fs: anytype, paths: []const []const u8, diags: *Di
     };
     var loader: Loader = .{ .arena = arena, .fs = fs, .read = Thunk.read, .diags = diags };
     for (paths) |path| try loader.visit(try joinPath(arena, "", path), null, null);
-    return .{ .docs = loader.docs.items, .blocks = loader.blocks.items, .companion = loader.companion };
+    return .{ .docs = loader.docs.items, .blocks = loader.blocks.items, .companion = loader.companion, .quotes = loader.quotes.items, .listed = loader.listed.items };
 }
 ----
 
 === Tests
 
-The tests use a few documents held in memory. They check the reading order (L6) and the three ways C10 can happen: a document that includes itself, one that is in the set twice, and one that is missing or of a kind that is not read. The last test follows a style through includes, with a document that names its own, a companion, and a style file that does not exist (C12).
+The tests use a few documents held in memory. They check the reading order (L6) and the three ways C10 can happen: a document that includes itself, one that is in the set twice, and one that is missing or of a kind that is not read. The last test follows a style through includes, with a document that names its own, a companion, and a style file that does not exist (C12). Another puts quotes in two documents, and checks their order, their paths from the current directory, and their place among the blocks.
 
 … test helpers :file: docset.zig
 [source,zig]
@@ -309,6 +340,28 @@ test "L6: includes are followed at their position, depth first, relative to the 
     for (docs, set.docs) |w, doc| try t.expectEqualStrings(w, doc.path);
     try t.expectEqual(types.Format.markdown, set.docs[4].format);
     try t.expectEqual(2, set.blocks[2].label.doc);
+}
+
+test "Q1: quotes are in reading order, with paths relative to their document" {
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var fs: MemoryFs = .{ .files = &.{
+        .{ "book/main.adoc", "… :quote: ../src/a.zig\n----\nx\n----\ninclude::part/one.adoc[]\n… :file: m\n----\n----\n" },
+        .{ "book/part/one.adoc", "… :quote: b.zig\n----\ny\n----\n" },
+    } };
+    var diags = Diagnostics.init(a);
+    const set = try load(a, &fs, &.{"book/main.adoc"}, &diags);
+    try t.expectEqual(0, diags.list.items.len);
+    try t.expectEqual(2, set.quotes.len);
+    try t.expectEqualStrings("src/a.zig", set.quotes[0].path);
+    try t.expectEqualStrings("../src/a.zig", set.quotes[0].written);
+    try t.expectEqualStrings("book/part/b.zig", set.quotes[1].path);
+    try t.expectEqual(1, set.quotes[1].doc);
+    try t.expectEqual(3, set.listed.len);
+    try t.expectEqual(Listed{ .quote = 0 }, set.listed[0]);
+    try t.expectEqual(Listed{ .quote = 1 }, set.listed[1]);
+    try t.expectEqual(Listed{ .block = 0 }, set.listed[2]);
 }
 
 test "C10: a document that includes itself, directly or through others" {

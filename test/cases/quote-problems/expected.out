@@ -1,0 +1,9 @@
+doc/p.adoc:5: quote of src/a.zig: none of the quote's lines is still in the file once
+doc/p.adoc:15: quote of src/gone.zig: the file does not exist
+doc/p.adoc:22: quote of src/a.zig: line 7 of the file would read as an elision
+next: choose the lines of each quote above again, from its file, and put them in the quote by hand; then run untangle again; nothing was written
+doc/p.adoc:5: quote of src/a.zig is stale
+doc/p.adoc:15: quote of src/gone.zig is stale
+doc/p.adoc:22: quote of src/a.zig is stale
+Q6: the edited documents have errors: doc/q.adoc:10: C6: the code block is never closed; no document was written
+next: a line of a quoted file probably reads as the end of its quote's block; give that quote a longer delimiter, then run untangle again

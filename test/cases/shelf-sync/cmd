@@ -1,0 +1,1 @@
+litmus tangle > /dev/null && cp new-vm.zig src/vm.zig && litmus sync && litmus sync && litmus check

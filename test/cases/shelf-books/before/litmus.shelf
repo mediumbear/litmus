@@ -1,0 +1,4 @@
+# The books of Hop
+vm      doc/vm/book.adoc
+guide   doc/guide/book.adoc
+notes   doc/notes/book.md

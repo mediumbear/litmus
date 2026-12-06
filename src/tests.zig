@@ -19,4 +19,6 @@ test {
     _ = @import("assemble.zig");
     _ = @import("setup.zig");
     _ = @import("live.zig");
+    _ = @import("quote.zig");
+    _ = @import("shelf.zig");
 }

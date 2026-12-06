@@ -20,7 +20,7 @@ flowchart LR
 
 === Starting the server
 
-Watch starts the server before its first run, when `--live` names a folder of pages. The server needs to know where the map is, for the lines of tangled files (E4, E6), and that depends on whether the set is a companion (R2), so the set is loaded once here. The state is made in the command's arena, which lives as long as watch. `listen` binds to the loopback address only (E1). The server runs concurrently with the loop, on its own unit of concurrency from `Io`, and is never awaited: it ends when watch does.
+Watch starts the server before its first run, when `--live` names a folder of pages. The server needs to know where the maps are, for the lines of tangled files (E4, E6). A document set has one map, and where it is depends on whether the set is a companion (R2). On a shelf, watch with no documents serves every book, and each book has its own map (K4). So the books are picked as `forBooks` picks them (chapter 13), and each set is loaded once here to find its map. The state is made in the command's arena, which lives as long as watch. `listen` binds to the loopback address only (E1). The server runs concurrently with the loop, on its own unit of concurrency from `Io`, and is never awaited: it ends when watch does.
 
 … startLive :file: main.zig
 [source,zig]
@@ -28,17 +28,31 @@ Watch starts the server before its first run, when `--live` names a folder of pa
 /// E1: starts serving the pages beside watch's loop. Prints the problem and returns null if it
 /// cannot.
 fn startLive(ctx: Context, options: Options, pages: []const u8) !?*live.State {
-    // The map is where the set keeps it (R2).
-    var diags = types.Diagnostics.init(ctx.arena);
-    var fs: DiskFs = .{ .io = ctx.io };
-    const set = try docset.load(ctx.arena, &fs, options.positional, &diags);
+    // The maps are where the set keeps its own (R2), or where the books keep theirs (K4).
+    var maps: std.ArrayList(live.MapAt) = .empty;
+    var targets: []const Options = &.{options};
+    if (options.positional.len == 0 or options.books.len > 0) {
+        if (try readShelf(ctx)) |books| {
+            if (try pickBooks(ctx, books.books, options)) |picked| {
+                const list = try ctx.arena.alloc(Options, picked.len);
+                for (picked, list) |book, *o| o.* = try forBook(ctx, options, book);
+                targets = list;
+            }
+        }
+    }
+    for (targets) |target| {
+        var diags = types.Diagnostics.init(ctx.arena);
+        var fs: DiskFs = .{ .io = ctx.io };
+        const set = try docset.load(ctx.arena, &fs, target.positional, &diags);
+        try maps.append(ctx.arena, .{ .dir = mapDirPath(target, set.companion), .file = target.map_file });
+    }
     const state = try ctx.arena.create(live.State);
     state.* = .{
         .io = ctx.io,
         .port = options.port,
         .pages = pages,
         .out_dir = options.out_dir,
-        .map_dir = mapDirPath(options, set.companion),
+        .maps = maps.items,
         .open_template = if (ctx.environ) |env| env.get("LITMUS_OPEN") else null,
     };
     const server = try ctx.arena.create(Io.net.Server);
@@ -143,6 +157,8 @@ For Claude Code the hook is a `UserPromptSubmit` hook in `.claude/settings.json`
 … tests
 ----
 
+The server reads the map and the documents. To open the file a quote shows, it also parses the document, which needs the parser, the document set's paths, and the search for a quote of chapter 12.
+
 … header :file: live.zig
 [source,zig]
 ----
@@ -153,6 +169,10 @@ const std = @import("std");
 const builtin = @import("builtin");
 const map = @import("map.zig");
 const output = @import("output.zig");
+const types = @import("types.zig");
+const parse = @import("parse.zig");
+const docset = @import("docset.zig");
+const quote = @import("quote.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -431,21 +451,21 @@ pub fn pagePath(arena: Allocator, target: []const u8) !?[]const u8 {
 }
 
 fn contentType(path: []const u8) []const u8 {
-    const types = [_][2][]const u8{
+    const kinds = [_][2][]const u8{
         .{ ".html", "text/html; charset=utf-8" },  .{ ".css", "text/css; charset=utf-8" },
         .{ ".js", "text/javascript; charset=utf-8" }, .{ ".mjs", "text/javascript; charset=utf-8" },
         .{ ".json", "application/json" },           .{ ".svg", "image/svg+xml" },
         .{ ".png", "image/png" },                   .{ ".jpg", "image/jpeg" },
         .{ ".gif", "image/gif" },                   .{ ".woff2", "font/woff2" },
     };
-    for (types) |entry| if (std.mem.endsWith(u8, path, entry[0])) return entry[1];
+    for (kinds) |entry| if (std.mem.endsWith(u8, path, entry[0])) return entry[1];
     return "application/octet-stream";
 }
 ----
 
 ==== Serving
 
-`State` is what the server and watch's loop share. Only `version` changes after the start, and it is atomic, since the two run at the same time.
+`State` is what the server and watch's loop share. It holds every map the pages may need, each as a folder and a path in it. Only `version` changes after the start, and it is atomic, since the two run at the same time.
 
 … State :file: live.zig
 [source,zig]
@@ -454,15 +474,19 @@ fn contentType(path: []const u8) []const u8 {
 pub const State = struct {
     io: Io,
     port: u16,
-    /// The folder of the pages (E1), `DIR` (E4), and the folder that holds the map.
+    /// The folder of the pages (E1), `DIR` (E4), and where the maps are: one for a
+    /// document set, and one for each book of a shelf (K4).
     pages: []const u8,
     out_dir: []const u8,
-    map_dir: []const u8,
+    maps: []const MapAt,
     /// `LITMUS_OPEN` (E6).
     open_template: ?[]const u8,
     /// Goes up after each run, and the pages reload when it does (E2).
     version: std.atomic.Value(u64) = .init(1),
 };
+
+/// A map: the folder that holds it, and its path in that folder.
+pub const MapAt = struct { dir: []const u8, file: []const u8 = output.map_path };
 
 pub fn listen(io: Io, port: u16) !Io.net.Server {
     const address: Io.net.IpAddress = .{ .ip4 = .loopback(port) };
@@ -543,7 +567,9 @@ fn handle(state: *State, arena: Allocator, stream: Io.net.Stream, log: *Io.Write
 }
 ----
 
-The two requests that do something. A selection is written with `writeAtomic`, as the map is, so that a hook never reads half of one. A request to open a file is answered only for a block that is in the map: the page names a document and a line, never a file, so it cannot ask to open anything else (E6).
+The two requests that do something. Both read the map, and on a shelf that is every book's map, put together: the books tangle different files (C15), so no file is in two of them. A map that cannot be read is left out, and the request finds no lines in it. A selection is written with `writeAtomic`, as the map is, so that a hook never reads half of one. A request to open a file is answered only for a block that is in the map: the page names a document and a line, never a file, so it cannot ask to open anything else (E6).
+
+A quote's block is not in the map, since tangle never reads it. So the document is parsed first, and when the line is a quote's label or one of its lines, the file is the one the label names, joined to the document's directory as the document set joins it (Q1). The page still names only a document and a line: the file comes from the document. The quote is found in its file as `check` finds it (Q4), and the file opens where the quote's first part starts. A stale quote cannot be found, and the answer says to untangle. `launch` runs the command for both kinds of block.
 
 … handlers :file: live.zig
 [source,zig]
@@ -553,11 +579,20 @@ fn readDoc(state: *State, arena: Allocator, path: []const u8) ?[]const u8 {
     return output.readOrNull(state.io, arena, Io.Dir.cwd(), path) catch null;
 }
 
+/// The maps, as one. The books of a shelf tangle different files (K5), so their maps
+/// together say where every line came from.
 fn readMap(state: *State, arena: Allocator) ?map.Map {
-    var dir = Io.Dir.cwd().openDir(state.io, state.map_dir, .{}) catch return null;
-    defer dir.close(state.io);
-    const text = (output.readOrNull(state.io, arena, dir, output.map_path) catch null) orelse return null;
-    return map.read(arena, text) catch null;
+    var files: std.ArrayList(map.MapFile) = .empty;
+    var found = false;
+    for (state.maps) |at| {
+        var dir = Io.Dir.cwd().openDir(state.io, at.dir, .{}) catch continue;
+        defer dir.close(state.io);
+        const text = (output.readOrNull(state.io, arena, dir, at.file) catch null) orelse continue;
+        const m = map.read(arena, text) catch continue;
+        files.appendSlice(arena, m.files) catch return null;
+        found = true;
+    }
+    return if (found) .{ .files = files.items } else null;
 }
 
 /// E4: writes the selection down, and says where it is.
@@ -581,15 +616,44 @@ fn select(state: *State, arena: Allocator, body: []const u8, log: *Io.Writer) !R
 
 const OpenRequest = struct { doc: []const u8, line: u32 };
 
-/// E6: opens the tangled file that a labeled block became, at its first line.
+/// E6: opens the tangled file that a labeled block became, at its first line, or the file a
+/// quote shows, where the quote starts.
 fn open(state: *State, arena: Allocator, body: []const u8, log: *Io.Writer) !Reply {
     const r = std.json.parseFromSliceLeaky(OpenRequest, arena, body, .{ .ignore_unknown_fields = true }) catch {
         return .{ .status = .bad_request, .body = "not a request to open a file\n" };
     };
     const text = readDoc(state, arena, r.doc) orelse return .{ .status = .not_found, .body = "no such document\n" };
+    const lines = try splitLines(arena, text);
+    if (try quoteAt(arena, r.doc, lines, r.line)) |q| {
+        const file_text = (output.readOrNull(state.io, arena, Io.Dir.cwd(), q.path) catch null) orelse return .{ .status = .not_found, .body = "the quoted file cannot be read\n" };
+        const found = (try quote.find(arena, q.lines, try splitLines(arena, file_text))) orelse return .{ .status = .not_found, .body = "the quote is stale; run litmus untangle\n" };
+        return launch(state, arena, log, q.path, found.starts[0] + 1);
+    }
     const m = readMap(state, arena) orelse return .{ .status = .not_found, .body = "no map; run litmus tangle\n" };
-    const code = codeLines(try splitLines(arena, text), r.line);
+    const code = codeLines(lines, r.line);
     const span = tangledRange(m, r.doc, code.first, code.last) orelse return .{ .status = .not_found, .body = "this block is not in the map\n" };
+    return launch(state, arena, log, span.file, span.first);
+}
+
+/// E6: the quote whose label or code is at `line` of the document, with its path from the
+/// current directory. Only a quote of the document can name the file to open, never the page.
+fn quoteAt(arena: Allocator, path: []const u8, lines: []const []const u8, line: u32) !?types.Quote {
+    const format = docset.formatOf(path) orelse return null;
+    const dir = std.fs.path.dirname(path) orelse "";
+    var diags = types.Diagnostics.init(arena);
+    const parsed = try parse.parse(arena, 0, .{ .path = path, .format = format, .lines = lines, .dir = dir }, &diags);
+    for (parsed.quotes) |q| {
+        if (line < q.line or line > q.first_line + q.lines.len) continue;
+        var found = q;
+        found.path = try docset.joinPath(arena, dir, q.written);
+        return found;
+    }
+    return null;
+}
+
+/// E6: runs the command that opens `file` at `line`.
+fn launch(state: *State, arena: Allocator, log: *Io.Writer, file: []const u8, line: u32) !Reply {
+    const span = .{ .file = file, .first = line };
     const argv = try openArgv(arena, state.open_template, builtin.os.tag, span.file, span.first);
     if (argv.len == 0) return .{ .status = .internal_server_error, .body = "LITMUS_OPEN is empty\n" };
     var child = std.process.spawn(state.io, .{ .argv = argv, .stdin = .ignore }) catch |e| {
@@ -604,7 +668,7 @@ fn open(state: *State, arena: Allocator, body: []const u8, log: *Io.Writer) !Rep
 
 ==== Tests
 
-The tests use a small document with a paragraph, a section title, and a labeled block with an excerpt command in it, and a map of three runs.
+The tests use a small document with a paragraph, a section title, and a labeled block with an excerpt command in it, and a map of three runs. A test of its own checks that the label of a quote and the lines of its block name the quoted file, with the path taken from the current directory, and that the lines around it do not.
 
 … tests :file: live.zig
 [source,zig]
@@ -612,6 +676,17 @@ The tests use a small document with a paragraph, a section title, and a labeled 
 // Tests ----------------------------------------------------------------------
 
 const t = std.testing;
+
+test "E6, Q1: a line of a quote's block names its file, from the current directory" {
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const lines = try splitLines(a, "= Guide\n\n… :quote: ../src/vm.zig\n[source,zig]\n----\nfn push() void {}\n----\n\nMore.\n");
+    try t.expectEqualStrings("src/vm.zig", (try quoteAt(a, "doc/guide.adoc", lines, 3)).?.path);
+    try t.expectEqualStrings("src/vm.zig", (try quoteAt(a, "doc/guide.adoc", lines, 6)).?.path);
+    try t.expect(try quoteAt(a, "doc/guide.adoc", lines, 9) == null);
+    try t.expect(try quoteAt(a, "doc/guide.adoc", lines, 1) == null);
+}
 
 const doc_text =
     \\= Title

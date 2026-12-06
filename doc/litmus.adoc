@@ -72,10 +72,13 @@ Excerpt command:: A Litmus command inside a labeled code block. It stands for an
 File root:: The code of all blocks labeled `… :file: path` with no name, joined in document order. Each file is tangled from its root.
 Illustration:: A code block without a document command. It is shown, never tangled.
 Document set:: The documents named on the command line, and the documents they include, in reading order.
+Quote:: A code block labeled `… :quote: path`. It shows lines of a file that the document does not tangle, and untangle keeps it up to date with that file. See <<quotes>>.
+Book:: The document set of one main document, with an id. A book has a title, chapters, and the files it tangles.
+Shelf:: The books of one project, which share one source root. The file `litmus.shelf` lists them. See <<shelf>>.
 
 == Syntax
 
-*Rule L1.* A document command is either `… name :file: path`, which labels a block of an excerpt, or `… :file: path`, which labels a block of a file root. Every document command names its file.
+*Rule L1.* A document command is `… name :file: path`, which labels a block of an excerpt, `… :file: path`, which labels a block of a file root, or `… :quote: path`, which labels a quote (Q1). Every document command names its file.
 
 * A name is the text before `:file:`, with surrounding spaces removed. It may contain spaces. It may not start with `:`.
 * A path is relative and uses `/`. It has no `..` parts and does not start with `/`.
@@ -84,7 +87,7 @@ Document set:: The documents named on the command line, and the documents they i
 
 *Rule L3.* An excerpt command is `… name`, alone on its line, inside a labeled block. Whatever comes before the `…` is the command's indent.
 
-*Rule L4.* In a labeled block, every Litmus command is an excerpt command. A line of code cannot start with `…`. The ellipsis character is rare in code.
+*Rule L4.* In a labeled block, every Litmus command is an excerpt command, and in a quote, every Litmus command is an elision (Q3). A line of code cannot start with `…`. The ellipsis character is rare in code.
 
 *Rule L5.* Litmus commands are ignored in illustrations, in literal blocks (`....`), comment blocks (`////`), passthrough blocks (`++++`), and on comment lines (`//`). That is how a document such as this one can show Litmus in its examples.
 
@@ -136,7 +139,7 @@ Each of these is an error, reported as `document:line: message`. If there is any
 
 *Check C6.* A code block is still open at the end of its document.
 
-*Check C7.* A path breaks L1 or L8, or an `include::` breaks L6. A path may also not contain a tab, since the map separates its fields with tabs.
+*Check C7.* A path breaks L1 or L8, or an `include::` or a quote's path breaks L6. A path may also not contain a tab, since the map separates its fields with tabs.
 
 *Check C8.* A `:litmus-dir:`, `:litmus-style:` or `:litmus-companion:` comes after a document command, or appears twice in one document.
 
@@ -144,7 +147,7 @@ Each of these is an error, reported as `document:line: message`. If there is any
 
 *Check C10.* A document includes itself, directly or through other documents, is in the document set twice, or names a document that does not exist.
 
-*Check C11.* A document command has no `:file:`, has `:file:` twice, has an attribute other than `:file:` and `:executable:`, or has a name that starts with `:`.
+*Check C11.* A document command has no `:file:` and no `:quote:`, has either twice or both, has an attribute other than `:file:`, `:executable:` and `:quote:`, has a name that starts with `:`, or labels a quote and has a name or `:executable:`.
 
 *Check C12.* The style file that a document names does not exist.
 
@@ -156,7 +159,7 @@ Since every label names its file, a reader or an agent knows where a block lands
 
 == The Map
 
-Tangle writes `.litmus/map` in the output directory. For every line of every tangled file, it says where the line came from, and it records what tangle last wrote (T6). The map is not committed. Losing it loses nothing: tangle then accepts a file that equals its tangled text as unchanged.
+Tangle writes `.litmus/map` in the output directory, or `.litmus/maps/ID` there for a book of a shelf (K4). For every line of every tangled file, it says where the line came from, and it records what tangle last wrote (T6). The map is not committed. Losing it loses nothing: tangle then accepts a file that equals its tangled text as unchanged.
 
 The map is text. The first line is `litmus map 1`. Each file starts with a line of three fields separated by tabs: `file`, its path, and the SHA-256 of the text tangle wrote, in lowercase hexadecimal. Then one line per _run_, a group of consecutive lines of the file that come from consecutive lines of one block. A run has six fields, separated by tabs:
 
@@ -191,7 +194,7 @@ Tangles the document set into files under `DIR` (the current directory by defaul
 Tangles in memory and compares the result with the files under `DIR`. For each file that differs or is missing, it prints the first line that differs and where that line is in the document. It exits with 1 if any file differs. This is the round-trip check, run after every change.
 
 `litmus where [-o DIR] [DOCUMENT] FILE:LINE`::
-Reads the map under `DIR`, or the map of the companion `DOCUMENT` (R2), and prints the document line that `FILE:LINE` came from, as `document:line (excerpt)`, with `(file root)` for the root of the file. This turns a compiler error into a place in the document.
+Reads the map under `DIR`, or the map of the companion `DOCUMENT` (R2), or every book's map in a shelf (K6), and prints the document line that `FILE:LINE` came from, as `document:line (excerpt)`, with `(file root)` for the root of the file. This turns a compiler error into a place in the document.
 
 `litmus guide`::
 Prints the guide for agents, below.
@@ -223,6 +226,12 @@ Prints one line per labeled block of the document set, in reading order: where i
 `litmus assemble SKELETON TEMPLATE OUTPUT`::
 Writes a document from a template of prose and the blocks of a skeleton. See <<assemble>>.
 
+`litmus quotes DOCUMENT...`::
+Prints each quote of the document set, where it starts in its file, and whether it is fresh. See <<quotes>>.
+
+`litmus shelf`::
+Prints the books of the shelf. See <<shelf>>.
+
 `litmus setup`::
 Installs what Litmus brings for the user rather than for a project: the review skill, the weave, the widget kit and the script that renders. See <<setup>>.
 
@@ -231,6 +240,8 @@ Installs what Litmus brings for the user rather than for a project: the review s
 *Rule N2.* A document named on the command line is a path relative to the current directory, or an absolute path. Its `.` and `..` parts are resolved as text, and an absolute path stays absolute.
 
 Document paths are recorded in the map as they were given, so Litmus is run from the same directory each time, normally the project's root.
+
+*Rule N3.* In a project with a shelf, `DOCUMENT...` may be left out, and `-b ID` picks books (K3).
 
 [[guide]]
 == The Guide
@@ -259,7 +270,7 @@ Tangle with `litmus tangle -o DIR DOCUMENT...`, and make sure
 <!-- /litmus -->
 ....
 
-`DIR` and `DOCUMENT...` are filled in from the command. When `DIR` is the current directory, the `-o DIR` and the `DIR/` are left out. `litmus` is replaced by the path init was run with, when that path contains a `/`, so the line works when Litmus is not on the `PATH`.
+`DIR` and `DOCUMENT...` are filled in from the command. When `DIR` is the current directory, the `-o DIR` and the `DIR/` are left out. In a project with a shelf, init is run without documents, `DOCUMENT...` is left out of every command, and the map is `.litmus/maps/` (K3, K4). `litmus` is replaced by the path init was run with, when that path contains a `/`, so the line works when Litmus is not on the `PATH`.
 
 *Rule I2.* In `CLAUDE.md`, the file Claude Code reads, it adds a line `@AGENTS.md`, which imports `AGENTS.md`, unless a line already does.
 
@@ -321,7 +332,7 @@ placed at a boundary: hello.zig:5 went after "… greet" at hello.adoc:9
 
 *Rule W1.* Watch runs sync once at the start. After that it runs sync whenever a watched file has changed and then stayed unchanged for one interval, so a formatter that rewrites many files, or an editor that saves in steps, causes one run.
 
-*Rule W2.* The watched files are the documents of the document set and the tangled files. The set is worked out again after every run, since an include may have been added or removed.
+*Rule W2.* The watched files are the documents of the document set, the tangled files, and the files its quotes name (Q1). The set is worked out again after every run, since an include may have been added or removed.
 
 *Rule W3.* A change is a difference from what was seen last in whether the file exists, its size, or its modification time. Files are looked at once every interval, 200 milliseconds unless `--interval` says otherwise.
 
@@ -346,7 +357,7 @@ A reader of the woven pages often wants to change what they read: rewrite this p
 
 *Rule E5.* `litmus selection` prints the selection and deletes it, so that an agent is given each selection once. It prints nothing if there is none, and always exits with 0.
 
-*Rule E6.* In a live page, the file name of a label is a link. Following it asks watch to open the tangled file at the line that the first line of the block became, found in the map. Watch opens only files that are in the map. It runs the command in the environment variable `LITMUS_OPEN`, split at spaces, with `{file}` and `{line}` in it replaced. Without it, the command is `open {file}` on macOS and `xdg-open {file}` elsewhere, which opens the file in the application that the system gives its type, such as Xcode for a `.swift` file. `xed --line {line} {file}` opens Xcode at the line, and `code -g {file}:{line}` opens Visual Studio Code there.
+*Rule E6.* In a live page, the file name of a label is a link. Following it asks watch to open the tangled file at the line that the first line of the block became, found in the map. Watch opens only files that are in the map. The file name of a quote's label opens its file at the line where the quote starts, found as in Q4, and watch opens only files that a quote of the set names. It runs the command in the environment variable `LITMUS_OPEN`, split at spaces, with `{file}` and `{line}` in it replaced. Without it, the command is `open {file}` on macOS and `xdg-open {file}` elsewhere, which opens the file in the application that the system gives its type, such as Xcode for a `.swift` file. `xed --line {line} {file}` opens Xcode at the line, and `code -g {file}:{line}` opens Visual Studio Code there.
 
 *Rule E7.* Watch takes a selection or a request to open a file only as a `POST` with a JSON body, and refuses one whose `Origin` header names another site than its own address.
 
@@ -364,6 +375,84 @@ A companion document explains code that it does not own: code someone else wrote
 *Rule R4.* Untangle and check work as for any document set. Untangle is how a companion follows the code: a change in the code is carried into the document.
 
 *Rule R5.* If a companion's code was changed in the document, sync and watch do not tangle it. They report it, and say to undo the change in the document, or to run `untangle --force`, which takes the code's version.
+
+[[quotes]]
+== Quotes
+
+A document often needs to show code that it does not own. A programmer's guide shows the function a reader calls, a manual shows the configuration it describes, and one book shows a few lines that another book explains in full. A quote is such a block. It flows the other way from a labeled block: tangle never reads it, and untangle copies the file's current lines into it. The file is the truth, and the quote follows it.
+
+....
+Spawning goes through the world, which hands back an entity:
+
+… :quote: ../engine/src/world.zig
+[source,zig]
+----
+pub fn spawn(self: *World, kind: Kind) !Entity {
+    const id = try self.ids.next();
+    … the entity is added to its archetype
+    return .{ .id = id };
+}
+----
+....
+
+A quote is found in its file by its own lines. It needs no line numbers, which break when code above it moves, and no markers in the code, which the code's owner did not ask for.
+
+*Rule Q1.* A quote is a code block labeled `… :quote: path`, under the same rule as L2. The path is relative to the document, like an include (L6), and may go up with `..`. `:litmus-dir:` does not apply to it (L8), since a quote names code that the document does not tangle.
+
+*Rule Q2.* Tangle ignores quotes. They are part of no file root and no excerpt, C1 to C4 do not apply to them, and they do not count in the documents' hash (U7). For the direction of sync, a quote is like prose: changing it never makes the documents differ from the map.
+
+*Rule Q3.* In a quote, every Litmus command is an _elision_. It stands for one or more lines of the file that the quote leaves out. The text after the `…` is for the reader, and may be empty. The runs of lines between elisions, and before the first and after the last, are the quote's _parts_. A quote has at least one part. An elision may come first or last, and two elisions in a row stand for one.
+
+*Rule Q4.* A quote may leave out an indent that its lines share. A quote _matches_ its file when there is one string, the quote's indent, such that each part equals consecutive lines of the file with the indent put in front of every non-empty line, and the parts come in the file in their order, with at least one line between two parts, and one line before the first part or after the last where an elision stands there. An empty line of a quote matches a file line that is empty or holds only spaces and tabs. A quote that matches is _fresh_, wherever and however often it matches.
+
+*Rule Q5.* Untangle refreshes every quote that is not fresh, whether or not the files that the documents tangle changed (U1). Sync does the same after what its direction calls for, even when it finds the files in sync. The lines that occur once in the quote and once in the file, in the longest run of them that the file keeps in order, are its _anchors_. The first anchor fixes the quote's indent. Each part that holds an anchor is placed by its anchors, after the part before it, and aligned with the file there by the line diff (U2). Its new lines are the file's lines from the one its first line became to the one its last line became, a changed line becoming the line that replaced it if it is still like it, with the same start or end for half its length. A part that holds no anchor is placed in the gap that its neighbours leave, where each of its lines is the file's line or like it, and keeps its number of lines. The quote's indent is taken off the new lines, and the elisions are kept.
+
+*Rule Q6.* A quote that cannot be refreshed is reported, not guessed: its file is missing, the first or last line of a part became no line of the file, fewer than half of the quote's non-empty lines are still in the file, two parts would overlap or come out of order, a new line does not start with the quote's indent, or a new line would read as an elision or end the block. A quote's path is relative to the current directory when it is printed. As with U5, if anything is reported, untangle writes nothing.
+
+*Rule Q7.* Untangle reports every quote it refreshed as _needs prose_, whether it grew or not, since the prose around a changed quote may no longer be true: `needs prose: guide.adoc:88 (quote of ../engine/src/world.zig) changed`.
+
+*Rule Q8.* `check` reports a quote that is not fresh as `document:line: quote of PATH is stale`, and exits with 1. A quote edited by hand is stale too, and the next untangle replaces the edit with the file's lines.
+
+*Rule Q9.* `litmus quotes DOCUMENT...` prints one line per quote of the document set, in reading order: `DOCUMENT:LINE  PATH:LINE  fresh` or `stale`, where the second line is where the quote's first part starts in the file, or `-` when it is stale. In a shelf, a fresh quote of a file that a book tangles adds `  from ID DOCUMENT:LINE (EXCERPT)`: the book, and the document line and excerpt that the quote's first line comes from, found in that book's map.
+
+[[shelf]]
+== Shelves
+
+A large project has more than one book. A virtual machine has a book on its implementation, its live coding environment has another, a programmer's guide teaches both with sample code of its own, and each sample app has a book too. They all share one source root. The shelf lists them, so that every command can act on all of them at once, and so that they never tangle into each other's files.
+
+....
+# id      main document
+vm        doc/vm/book.adoc
+live      doc/live/book.adoc
+guide     doc/guide/book.adoc
+pong      doc/samples/pong.adoc
+....
+
+A book owns the files it tangles, and other books refer to them: to code by quote (<<quotes>>), and to prose by link (V8).
+
+*Rule K1.* The shelf is the file `litmus.shelf` in the current directory, the project's root (N2). Each line that is not blank and does not start with `#` names a book: its id, then spaces or tabs, then the path of its main document, relative to the shelf. An id is made of letters, digits, `-` and `_`. The order of the lines is the order of the shelf.
+
+*Rule K2.* A book is the document set of its main document (L6). Its title is its main document's title. A document belongs to one book only.
+
+*Rule K3.* A command that takes documents and is given none acts on every book of the shelf, in order, each as if its main document alone had been named, and prints `book ID` before each book's output. Tangle then passes over a companion book, since it never writes to the code (R3), and brings the companion's map up to date when its code is the files' (R2). `-b ID`, which may be given more than once, picks books instead. A command given a book's main document acts on that book. A command given any other documents works as it does without a shelf.
+
+*Rule K4.* Each book has its own map, `DIR/.litmus/maps/ID`. A companion's is `.litmus/maps/ID` in the current directory, since nothing is written under `DIR` (R2). Tangling one book never changes another book's map.
+
+*Rule K5.* No two books that are not companions tangle the same file. A command that acts on books reads the documents of every book of the shelf first, and reports C14 and C15 before it does anything. A companion owns nothing, so it may follow a file that another book tangles.
+
+*Rule K6.* `litmus where FILE:LINE` in a shelf looks in every book's map, and puts the book's id in front of what it prints: `vm: doc/vm/frames.adoc:120 (Frame.push)`. When no book tangles the file, it reads `DIR/.litmus/map` as without a shelf.
+
+*Rule K7.* `litmus watch` given no documents watches the whole shelf. Its watched files are every book's documents, the files they tangle, and the files their quotes name. A run syncs each book whose documents or files changed, and then refreshes the quotes of every book (Q5). With `--live`, it serves the pages of every book.
+
+*Rule K8.* `litmus shelf` prints one line per book, in order: `ID  DOCUMENT  TITLE`, with two spaces between the fields. A script that weaves the books reads it.
+
+Each of these is reported as `litmus.shelf:line: message`, or `document:line: message`, and then nothing is written:
+
+*Check C13.* A line of the shelf has no path, has an id with other characters, or repeats an id. A main document does not exist.
+
+*Check C14.* A document is in the sets of two books.
+
+*Check C15.* A file is tangled by two books that are not companions (K5).
 
 [[adopt]]
 == Adopt
@@ -399,7 +488,7 @@ The body is the lines after the declaration line, up to the closing line. Every 
 
 `litmus blocks` lets a writer, often an agent, learn the names and sizes of a document's blocks without reading the document.
 
-*Rule B1.* Each line is `DOCUMENT:LINE  FILE  NAME  N lines`, with two spaces between the fields. `LINE` is the line of the block's label, `NAME` is `(file root)` for a file root, and `N` counts the block's lines of code. A block that marks lines (L12) adds `  changed RANGES` and `  removed N`, as its source line says them.
+*Rule B1.* Each line is `DOCUMENT:LINE  FILE  NAME  N lines`, with two spaces between the fields. `LINE` is the line of the block's label, `NAME` is `(file root)` for a file root and `(quote)` for a quote, whose `FILE` is its path from the current directory, and `N` counts the block's lines of code. A block that marks lines (L12) adds `  changed RANGES` and `  removed N`, as its source line says them.
 
 *Rule B2.* Blocks reads the documents only. It does not need the code, and it reports the errors that loading the set finds (C5 to C11), but not those of excerpts (C1 to C4).
 
@@ -442,6 +531,10 @@ Asciidoctor with a small extension, `doc/litmus-weave.rb`. A document command be
 *Rule V5.* Every labeled listing carries its file and name, so that a script on the page can find it and light some of its lines: `LitmusLines.light("NAME", "3..7;12")`, or `"FILE NAME"` when names clash, and `LitmusLines.clear()`. Line numbers count from the block's first line, as in L12.
 
 *Rule V6.* If the environment variable `LITMUS_LIVE` is set to a directory, the weave makes live pages (E3). It records, for each block, the document it is in, as a path from that directory, and the line where it starts, and it adds the script that sends selections and opens files. Without the variable, the pages hold neither, so that published pages name no paths on the writer's computer.
+
+*Rule V7.* A quote shows as its block, with a label that names its path. An elision shows as its line, `…` and its text, set apart from the code. In a shelf, the label of a fresh quote of a file that a book tangles also says `from TITLE`, a link to the block its first line comes from, as `litmus quotes` gives it (Q9).
+
+*Rule V8.* In a shelf, the link `+book:ID[text]+` goes to the main page of book `ID`, and `+book:ID#ANCHOR[text]+` to the anchor in its pages, on whichever page holds it (V2). Each book's pages go to the folder `ID` beside the shelf page, the page of a document that sets the attribute `litmus-shelf`. Where that page has the line `litmus-shelf::[]`, the weave lists the books, each with its title, as a link to its main page.
 
 == Markdown
 

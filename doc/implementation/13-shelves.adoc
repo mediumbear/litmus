@@ -1,0 +1,565 @@
+== Shelves
+
+:litmus-dir: src
+
+A project may hold several books that share one source root: the implementation of a virtual machine, a guide for its programmers, the sample programs. Each book has its own documents, its own files and its own map. The shelf names them (K1), so that one command can act on all of them, and so that Litmus can check that no two books claim the same document or the same file (C14, C15).
+
+This chapter has two parts. `shelf.zig` reads the shelf and checks the books, with no IO. Then come the parts of `main.zig` that run a command over the books.
+
+=== Reading the shelf
+
+… :file: shelf.zig
+[source,zig]
+----
+… header
+
+… Book
+
+… parse
+
+… find and bookOf
+
+… mapPath
+
+… title
+
+… Loaded
+
+… check
+
+… tests
+----
+
+The file needs the scanner to split the shelf into lines, and the document set for its paths.
+
+… header :file: shelf.zig
+[source,zig]
+----
+//! The shelf (K1 to K8, C13 to C15): the books of one project, which share one source
+//! root. This file reads the shelf and checks that the books keep to their own documents
+//! and files. No IO.
+
+const std = @import("std");
+const types = @import("types.zig");
+const scan = @import("scan.zig");
+const docset = @import("docset.zig");
+
+const Allocator = std.mem.Allocator;
+----
+
+The shelf is the file `litmus.shelf` in the current directory. A book is an id and the path of its main document, from the current directory, which is where the shelf is. The book remembers the line of the shelf that names it, so that a problem with the book can point there.
+
+… Book :file: shelf.zig
+[source,zig]
+----
+/// K1: the shelf is this file, in the current directory.
+pub const file_name = "litmus.shelf";
+
+pub const Book = struct {
+    id: []const u8,
+    /// The main document, from the current directory, which is the shelf's own.
+    path: []const u8,
+    /// The line of the shelf that names it.
+    line: u32,
+};
+
+/// A problem of the shelf, at a line of it.
+pub const Problem = struct { line: u32, message: []const u8 };
+
+pub const Parsed = struct { books: []const Book, problems: []const Problem };
+----
+
+Each line of the shelf that is not empty and not a comment is an id, then spaces or a tab, then a path (K1). An id is letters, digits, `-` and `_`, since it becomes a file name in `.litmus/maps/` and a word on the command line. The path is cleaned with the document set's `joinPath`, so `./doc/live/book.adoc` and `doc/live/book.adoc` are the same book. C13's problems are collected, and the books that are fine are still returned, so that every problem is reported at once.
+
+… parse :file: shelf.zig
+[source,zig]
+----
+const blank = " \t\r";
+
+fn idOk(id: []const u8) bool {
+    for (id) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_') return false;
+    }
+    return id.len > 0;
+}
+
+/// K1, C13: the books the shelf names, in its order.
+pub fn parse(arena: Allocator, text: []const u8) !Parsed {
+    var books: std.ArrayList(Book) = .empty;
+    var problems: std.ArrayList(Problem) = .empty;
+    for (try scan.splitLines(arena, text), 1..) |raw, n| {
+        const line = std.mem.trim(u8, raw, blank);
+        if (line.len == 0 or line[0] == '#') continue;
+        const number: u32 = @intCast(n);
+        const id_end = std.mem.indexOfAny(u8, line, blank) orelse line.len;
+        const id = line[0..id_end];
+        const path = std.mem.trim(u8, line[id_end..], blank);
+        if (!idOk(id)) {
+            try problems.append(arena, .{ .line = number, .message = try std.fmt.allocPrint(arena, "C13: the id {s} may hold only letters, digits, '-' and '_'", .{id}) });
+            continue;
+        }
+        if (path.len == 0) {
+            try problems.append(arena, .{ .line = number, .message = try std.fmt.allocPrint(arena, "C13: the book {s} names no main document", .{id}) });
+            continue;
+        }
+        if (find(books.items, id)) |earlier| {
+            try problems.append(arena, .{ .line = number, .message = try std.fmt.allocPrint(arena, "C13: the id {s} is already the book of line {d}", .{ id, earlier.line }) });
+            continue;
+        }
+        try books.append(arena, .{ .id = id, .path = try docset.joinPath(arena, "", path), .line = number });
+    }
+    return .{ .books = books.items, .problems = problems.items };
+}
+----
+
+A book is found by its id, for `-b`, or by its main document, for a command that names one (K3).
+
+… find and bookOf :file: shelf.zig
+[source,zig]
+----
+pub fn find(books: []const Book, id: []const u8) ?Book {
+    for (books) |book| if (std.mem.eql(u8, book.id, id)) return book;
+    return null;
+}
+
+/// The book whose main document is `document`, a path from the current directory.
+pub fn bookOf(arena: Allocator, books: []const Book, document: []const u8) !?Book {
+    const path = try docset.joinPath(arena, "", document);
+    for (books) |book| if (std.mem.eql(u8, book.path, path)) return book;
+    return null;
+}
+----
+
+A book's map is `.litmus/maps/ID`, under the book's `:litmus-dir:`. The caller decides which directory that is: a companion book's map is under the current directory, since a companion tangles no files of its own (K4).
+
+… mapPath :file: shelf.zig
+[source,zig]
+----
+/// K4: where a book's map is, under `DIR` or, for a companion, the current directory.
+pub fn mapPath(arena: Allocator, id: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(arena, ".litmus/maps/{s}", .{id});
+}
+----
+
+`litmus shelf` prints each book's title, which is its main document's: the first title line of the document.
+
+… title :file: shelf.zig
+[source,zig]
+----
+/// K2: a book's title is its main document's: the first `= ` line of asciidoc, or `# `
+/// line of Markdown.
+pub fn title(format: types.Format, lines: []const []const u8) ?[]const u8 {
+    const mark = if (format == .asciidoc) "= " else "# ";
+    for (lines) |line| {
+        if (std.mem.startsWith(u8, line, mark)) return std.mem.trim(u8, line[mark.len..], blank);
+    }
+    return null;
+}
+----
+
+=== Books keep to their own
+
+The checks of C14 and C15 need every book loaded: its documents, in reading order, and its labeled blocks. A companion book is loaded too, since its documents must still be its own, but it tangles nothing, so it owns no files (K5).
+
+… Loaded :file: shelf.zig
+[source,zig]
+----
+/// What the checks of C14 and C15 need of a book: its documents, its labeled blocks, and
+/// whether it is a companion, which owns nothing.
+pub const Loaded = struct {
+    book: Book,
+    docs: []const types.Document,
+    blocks: []const types.Block,
+    companion: bool,
+};
+----
+
+`check` gives each document and each file to the first book that has it. A later book that has it too is a problem, at the later book's line. A file is in many blocks of a book, so the C15 problem is kept once for each file and pair of books.
+
+… check :file: shelf.zig
+[source,zig]
+----
+/// C14, C15: no document is in two books, and no file is tangled by two books that are
+/// not companions (K5). Each problem is at the line of the later book.
+pub fn check(arena: Allocator, books: []const Loaded) ![]const Problem {
+    var problems: std.ArrayList(Problem) = .empty;
+    var doc_owner: std.StringHashMapUnmanaged(u32) = .empty;
+    var file_owner: std.StringHashMapUnmanaged(u32) = .empty;
+    for (books, 0..) |loaded, i| {
+        const index: u32 = @intCast(i);
+        for (loaded.docs) |doc| {
+            const slot = try doc_owner.getOrPut(arena, doc.path);
+            if (!slot.found_existing) {
+                slot.value_ptr.* = index;
+            } else if (slot.value_ptr.* != index) {
+                try problems.append(arena, .{ .line = loaded.book.line, .message = try std.fmt.allocPrint(arena, "C14: {s} is in the books {s} and {s}", .{ doc.path, books[slot.value_ptr.*].book.id, loaded.book.id }) });
+            }
+        }
+        if (loaded.companion) continue;
+        for (loaded.blocks) |block| {
+            const slot = try file_owner.getOrPut(arena, block.label.file);
+            if (!slot.found_existing) {
+                slot.value_ptr.* = index;
+            } else if (slot.value_ptr.* != index) {
+                // Once for each file and book, not once for each of its blocks.
+                const message = try std.fmt.allocPrint(arena, "C15: {s} is tangled by the books {s} and {s}", .{ block.label.file, books[slot.value_ptr.*].book.id, loaded.book.id });
+                const seen = for (problems.items) |p| {
+                    if (std.mem.eql(u8, p.message, message)) break true;
+                } else false;
+                if (!seen) try problems.append(arena, .{ .line = loaded.book.line, .message = message });
+            }
+        }
+    }
+    return problems.items;
+}
+----
+
+The tests read a shelf with a comment, a blank line, a tab, a bad id, a book with no document and an id used twice, and check books that share a document and a file, and a companion that shares a file and is not a problem.
+
+… tests :file: shelf.zig
+[source,zig]
+----
+// Tests ----------------------------------------------------------------------
+
+const t = std.testing;
+
+test "K1, C13: the shelf names books by id and main document" {
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const parsed = try parse(a, "# id      main document\n" ++
+        "vm        doc/vm/book.adoc\n" ++
+        "\n" ++
+        "live\t./doc/live/book.adoc\n" ++
+        "bad!      doc/x.adoc\n" ++
+        "lonely\n" ++
+        "vm        doc/again.adoc\n");
+    try t.expectEqual(2, parsed.books.len);
+    try t.expectEqualStrings("vm", parsed.books[0].id);
+    try t.expectEqualStrings("doc/vm/book.adoc", parsed.books[0].path);
+    try t.expectEqual(2, parsed.books[0].line);
+    try t.expectEqualStrings("doc/live/book.adoc", parsed.books[1].path);
+    try t.expectEqual(3, parsed.problems.len);
+    try t.expectEqual(5, parsed.problems[0].line);
+    try t.expect(std.mem.indexOf(u8, parsed.problems[1].message, "names no main document") != null);
+    try t.expect(std.mem.indexOf(u8, parsed.problems[2].message, "line 2") != null);
+    try t.expectEqualStrings("doc/live/book.adoc", (try bookOf(a, parsed.books, "doc/./live/book.adoc")).?.path);
+    try t.expect(try bookOf(a, parsed.books, "doc/other.adoc") == null);
+}
+
+test "K2: a book's title" {
+    try t.expectEqualStrings("The Hop VM", title(.asciidoc, &.{ "// a comment", "= The Hop VM", ":toc:" }).?);
+    try t.expectEqualStrings("Guide", title(.markdown, &.{"# Guide"}).?);
+    try t.expect(title(.asciidoc, &.{"== Not a title"}) == null);
+}
+
+fn testBlock(file: []const u8) types.Block {
+    return .{ .label = .{ .doc = 0, .line = 1, .name = null, .file = file, .executable = false }, .first_line = 3, .lines = &.{}, .commands = &.{} };
+}
+
+fn testDoc(path: []const u8) types.Document {
+    return .{ .path = path, .format = .asciidoc, .lines = &.{}, .dir = "" };
+}
+
+test "C14, C15: books keep to their own documents and files, and companions own nothing" {
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const books = [_]Loaded{
+        .{ .book = .{ .id = "vm", .path = "vm.adoc", .line = 1 }, .docs = &.{ testDoc("vm.adoc"), testDoc("shared.adoc") }, .blocks = &.{ testBlock("src/vm.zig"), testBlock("src/vm.zig") }, .companion = false },
+        .{ .book = .{ .id = "live", .path = "live.adoc", .line = 2 }, .docs = &.{ testDoc("live.adoc"), testDoc("shared.adoc") }, .blocks = &.{ testBlock("src/vm.zig"), testBlock("src/live.zig") }, .companion = false },
+        .{ .book = .{ .id = "notes", .path = "notes.adoc", .line = 3 }, .docs = &.{testDoc("notes.adoc")}, .blocks = &.{testBlock("src/vm.zig")}, .companion = true },
+    };
+    const problems = try check(a, &books);
+    try t.expectEqual(2, problems.len);
+    try t.expectEqual(2, problems[0].line);
+    try t.expectEqualStrings("C14: shared.adoc is in the books vm and live", problems[0].message);
+    try t.expectEqualStrings("C15: src/vm.zig is tangled by the books vm and live", problems[1].message);
+}
+----
+
+=== Running a command over the books
+
+A command given no documents acts on every book (K3). `forBooks` is the one place that decides that: the commands that act on documents (tangle, check, untangle, sync, style, blocks, quotes) each pass it the function that does the work for one set of documents. Without a shelf, or when the command names documents that are no book's main document, it runs once, as it did before there were shelves.
+
+`readShelf` reads the shelf, if there is one, and prints its problems. A book whose main document is missing, or is not a document, is a problem of the shelf too (C13), since nothing about the book can be done without it.
+
+… Books and readShelf :file: main.zig
+[source,zig]
+----
+/// The books of the shelf in the current directory (K1), and whether it is free of
+/// problems (C13), which are printed.
+const Books = struct { books: []const shelf.Book, ok: bool };
+
+/// Null when there is no shelf.
+fn readShelf(ctx: Context) !?Books {
+    const text = (output.readOrNull(ctx.io, ctx.arena, Io.Dir.cwd(), shelf.file_name) catch null) orelse return null;
+    const parsed = try shelf.parse(ctx.arena, text);
+    var ok = parsed.problems.len == 0;
+    for (parsed.problems) |p| try ctx.err.print("{s}:{d}: {s}\n", .{ shelf.file_name, p.line, p.message });
+    for (parsed.books) |book| {
+        if (docset.formatOf(book.path) == null) {
+            try ctx.err.print("{s}:{d}: C13: {s} is not a .adoc, .asciidoc, .asc or .md document\n", .{ shelf.file_name, book.line, book.path });
+            ok = false;
+        } else if (Io.Dir.cwd().statFile(ctx.io, book.path, .{})) |_| {} else |_| {
+            try ctx.err.print("{s}:{d}: C13: the main document {s} does not exist\n", .{ shelf.file_name, book.line, book.path });
+            ok = false;
+        }
+    }
+    return .{ .books = parsed.books, .ok = ok };
+}
+----
+
+`pickBooks` decides which books a command is for. `-b` names them by id. A command that names one document that is a book's main document is for that book, so that `litmus tangle doc/vm/book.adoc` writes the book's own map. Any other documents are not a book, and the empty list says so.
+
+… pickBooks :file: main.zig
+[source,zig]
+----
+/// K3: the books a command acts on. Empty when it is given documents that are not a book's
+/// main document, so that it works as without a shelf. Null on a usage error, which is printed.
+fn pickBooks(ctx: Context, books: []const shelf.Book, options: Options) !?[]const shelf.Book {
+    if (options.positional.len > 0 and options.books.len > 0) {
+        try ctx.err.writeAll("litmus: -b picks books, and documents may not be named with it\n");
+        return null;
+    }
+    if (options.books.len > 0) {
+        const picked = try ctx.arena.alloc(shelf.Book, options.books.len);
+        for (options.books, picked) |id, *book| {
+            book.* = shelf.find(books, id) orelse {
+                try ctx.err.print("litmus: the shelf has no book {s}\n", .{id});
+                return null;
+            };
+        }
+        return picked;
+    }
+    if (options.positional.len == 0) return books;
+    if (options.positional.len == 1) {
+        if (try shelf.bookOf(ctx.arena, books, options.positional[0])) |book| return try ctx.arena.dupe(shelf.Book, &.{book});
+    }
+    return &.{};
+}
+----
+
+The options for one book name its main document, and its map file. Commands read `map_file` wherever they read or write the map, so a book's map goes to `.litmus/maps/ID` and the rest of the command is unchanged.
+
+… forBook :file: main.zig
+[source,zig]
+----
+/// The options for one book: its main document, and its map (K3, K4).
+fn forBook(ctx: Context, options: Options, book: shelf.Book) !Options {
+    var o = options;
+    o.positional = try ctx.arena.dupe([]const u8, &.{book.path});
+    o.books = &.{};
+    o.book = book.id;
+    o.map_file = try shelf.mapPath(ctx.arena, book.id);
+    return o;
+}
+----
+
+Before any book is acted on, every book is loaded and checked (C14, C15), even when the command is for one book: a book cannot be tangled safely while another book tangles the same file.
+
+… booksAgree :file: main.zig
+[source,zig]
+----
+/// K5, C14, C15: every book is read, and none may share a document or a file it tangles
+/// with another. Prints the problems.
+fn booksAgree(ctx: Context, books: []const shelf.Book) !bool {
+    var loaded: std.ArrayList(shelf.Loaded) = .empty;
+    for (books) |book| {
+        var diags = types.Diagnostics.init(ctx.arena);
+        var fs: DiskFs = .{ .io = ctx.io };
+        const set = try docset.load(ctx.arena, &fs, &.{book.path}, &diags);
+        try loaded.append(ctx.arena, .{ .book = book, .docs = set.docs, .blocks = set.blocks, .companion = set.companion });
+    }
+    const problems = try shelf.check(ctx.arena, loaded.items);
+    for (problems) |p| try ctx.err.print("{s}:{d}: {s}\n", .{ shelf.file_name, p.line, p.message });
+    return problems.len == 0;
+}
+----
+
+`forBooks` puts it together. When it acts on more than one book, each book's output starts with `book ID`. Both streams are flushed after each book, so that a book's errors stay under its heading. `whole_shelf` tells tangle that it is acting on every book, which is when it passes over a companion instead of stopping (K5). The exit code is the worst of the books'.
+
+… forBooks :file: main.zig
+[source,zig]
+----
+/// K3: runs a command on each book it is for, or on the documents it is given. The exit
+/// code is the worst of the books'.
+fn forBooks(ctx: Context, options: Options, comptime run: fn (Context, Options) anyerror!u8) !u8 {
+    const books = (try readShelf(ctx)) orelse {
+        if (options.books.len > 0) {
+            try ctx.err.print("litmus: -b picks books of a shelf, and there is no {s} here\n", .{shelf.file_name});
+            return 2;
+        }
+        if (!try documentsOk(ctx, options.positional)) return 2;
+        return run(ctx, options);
+    };
+    if (!books.ok) return 1;
+    const picked = (try pickBooks(ctx, books.books, options)) orelse return 2;
+    if (picked.len == 0) {
+        if (!try documentsOk(ctx, options.positional)) return 2;
+        return run(ctx, options);
+    }
+    if (!try booksAgree(ctx, books.books)) return 1;
+    var worst: u8 = 0;
+    for (picked) |book| {
+        if (picked.len > 1) try ctx.out.print("book {s}\n", .{book.id});
+        var o = try forBook(ctx, options, book);
+        o.whole_shelf = options.positional.len == 0 and options.books.len == 0;
+        // What a book prints stays under its heading, on both streams.
+        try ctx.out.flush();
+        worst = @max(worst, try run(ctx, o));
+        try ctx.out.flush();
+        try ctx.err.flush();
+    }
+    return worst;
+}
+----
+
+`litmus shelf` prints one line for each book (K8): its id, its main document and its title. It exits with 1 when the shelf has problems, after printing them, so that it also checks the shelf.
+
+… shelfCommand :file: main.zig
+[source,zig]
+----
+/// K8: one line per book: its id, its main document, and its title.
+fn shelfCommand(ctx: Context, args: []const []const u8) !u8 {
+    const options = (try parseOptions(ctx, args, .{})) orelse return 2;
+    if (options.positional.len > 0) {
+        try ctx.err.writeAll(usage);
+        return 2;
+    }
+    const books = (try readShelf(ctx)) orelse {
+        try ctx.err.print("litmus: there is no {s} here\n", .{shelf.file_name});
+        return 1;
+    };
+    for (books.books) |book| {
+        const text = output.readOrNull(ctx.io, ctx.arena, Io.Dir.cwd(), book.path) catch null;
+        const lines_of = if (text) |bytes| try scan.splitLines(ctx.arena, bytes) else &.{};
+        const format = docset.formatOf(book.path) orelse .asciidoc;
+        try ctx.out.print("{s}  {s}  {s}\n", .{ book.id, book.path, shelf.title(format, lines_of) orelse "(no title)" });
+    }
+    return if (books.ok) 0 else 1;
+}
+----
+
+Watch is different. It runs sync again on every change, and it needs to know the files to watch. `syncAll` is `forBooks` for sync, gathering the files that each book watches, and the shelf itself, so that a book added to the shelf is seen (K7). When the shelf has problems, or the books do not agree, it watches the shelf and the main documents, so that the fix is seen. `syncWith` is sync for `forBooks`, which needs only the exit code. A path is watched once, even when two books name it: a file that one book tangles and another quotes would otherwise be in the list twice, and `watch.changed` would see the second copy as new on every look, so watch would never be quiet.
+
+… syncWith and syncAll :file: main.zig
+[source,zig]
+----
+fn syncWith(ctx: Context, options: Options) !u8 {
+    return (try syncOnce(ctx, options)).code;
+}
+
+/// K7: one run of sync for watch, over the books of the shelf or over the documents named.
+/// The files to watch are those of every book, and the shelf itself.
+fn syncAll(ctx: Context, options: Options) !SyncResult {
+    const books = (try readShelf(ctx)) orelse return syncOnce(ctx, options);
+    if (!books.ok) return .{ .code = 1, .watched = &.{shelf.file_name} };
+    const picked = (try pickBooks(ctx, books.books, options)) orelse return .{ .code = 2, .watched = &.{shelf.file_name} };
+    if (picked.len == 0) return syncOnce(ctx, options);
+    var watched: std.ArrayList([]const u8) = .empty;
+    try watched.append(ctx.arena, shelf.file_name);
+    if (!try booksAgree(ctx, books.books)) {
+        for (books.books) |book| try watched.append(ctx.arena, book.path);
+        return .{ .code = 1, .watched = watched.items };
+    }
+    var worst: u8 = 0;
+    for (picked) |book| {
+        if (picked.len > 1) try ctx.out.print("book {s}\n", .{book.id});
+        var o = try forBook(ctx, options, book);
+        o.whole_shelf = options.positional.len == 0 and options.books.len == 0;
+        try ctx.out.flush();
+        const result = try syncOnce(ctx, o);
+        try ctx.out.flush();
+        try ctx.err.flush();
+        worst = @max(worst, result.code);
+        // A file one book tangles may be one another book quotes. Each path is watched
+        // once, or it would look changed on every look.
+        for (result.watched) |path| {
+            const known = for (watched.items) |w| {
+                if (std.mem.eql(u8, w, path)) break true;
+            } else false;
+            if (!known) try watched.append(ctx.arena, path);
+        }
+    }
+    return .{ .code = worst, .watched = watched.items };
+}
+----
+
+=== Lines in other books
+
+`where` with no document (K6) and `litmus quotes` (Q9) both ask the same question: which book tangles this file, and where does this line of it come from? The answer is in the books' maps.
+
+`quotes` runs inside `forBooks`, which has read the shelf and printed its problems already, so it reads the shelf again without printing them. The quote's path is from the current directory, and a map's paths are from `DIR`, so `fromDir` turns the one into the other. A file outside `DIR` is tangled by no book.
+
+… readShelfQuietly and fromDir :file: main.zig
+[source,zig]
+----
+/// The books of the shelf, without printing its problems, which the command that reads it
+/// first has printed. Null without a shelf, or with one that has problems.
+fn readShelfQuietly(ctx: Context) !?[]const shelf.Book {
+    const text = (output.readOrNull(ctx.io, ctx.arena, Io.Dir.cwd(), shelf.file_name) catch null) orelse return null;
+    const parsed = try shelf.parse(ctx.arena, text);
+    if (parsed.problems.len > 0) return null;
+    return parsed.books;
+}
+
+/// A path from the current directory as a path from `DIR`, as maps have it, or null when it
+/// is not under `DIR`.
+fn fromDir(dir: []const u8, path: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, dir, ".") or dir.len == 0) return path;
+    const d = std.mem.trimEnd(u8, dir, "/");
+    if (path.len > d.len and std.mem.startsWith(u8, path, d) and path[d.len] == '/') return path[d.len + 1 ..];
+    return null;
+}
+----
+
+`bookMaps` loads each book's map once, from where the book keeps it (K4): a companion book's under the current directory, the others' under `DIR`. A book with no map yet, or one that cannot be read, has none, and is passed over.
+
+… bookMaps :file: main.zig
+[source,zig]
+----
+/// A book's map, if it has one that can be read.
+const BookMap = struct { id: []const u8, map: ?map.Map };
+
+/// K4: the map of each book, from where the book keeps it.
+fn bookMaps(ctx: Context, options: Options, books: []const shelf.Book) ![]const BookMap {
+    const maps = try ctx.arena.alloc(BookMap, books.len);
+    for (books, maps) |book, *bm| {
+        bm.* = .{ .id = book.id, .map = null };
+        const o = try forBook(ctx, options, book);
+        var diags = types.Diagnostics.init(ctx.arena);
+        var fs: DiskFs = .{ .io = ctx.io };
+        const set = try docset.load(ctx.arena, &fs, o.positional, &diags);
+        var dir = Io.Dir.cwd().openDir(ctx.io, mapDirPath(o, set.companion), .{}) catch continue;
+        defer dir.close(ctx.io);
+        const text = (output.readOrNull(ctx.io, ctx.arena, dir, o.map_file) catch null) orelse continue;
+        bm.map = map.read(ctx.arena, text) catch null;
+    }
+    return maps;
+}
+----
+
+`lineInBooks` looks for the file in each map. The books tangle different files (C15), so the first map that has the file is the only one. The line becomes a document line as `where` makes it: the run that holds it, and the line's distance from the run's start. A file that a map has, with no run at the line, is a line past its end.
+
+… lineInBooks :file: main.zig
+[source,zig]
+----
+/// Where a line of a tangled file came from, and in which book.
+const BookLine = struct { book: []const u8, doc: []const u8, line: u32, excerpt: []const u8 };
+const InBooks = union(enum) { none, no_line, at: BookLine };
+
+/// K6, Q9: looks for the line in the books' maps. The books tangle different files (C15),
+/// so at most one has the file. `path` is from `DIR`, as the maps have it.
+fn lineInBooks(maps: []const BookMap, path: []const u8, line: u32) InBooks {
+    for (maps) |bm| {
+        const m = bm.map orelse continue;
+        const file = m.find(path) orelse continue;
+        const at = map.findRun(file.runs, line) orelse return .no_line;
+        const run = file.runs[at];
+        const excerpt = if (std.mem.eql(u8, run.excerpt, ":file:")) "file root" else run.excerpt;
+        return .{ .at = .{ .book = bm.id, .doc = run.doc, .line = run.doc_line + (line - run.line), .excerpt = excerpt } };
+    }
+    return .none;
+}
+----

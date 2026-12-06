@@ -874,7 +874,7 @@ pub fn render(arena: Allocator, doc: Document) ![]const u8 {
 /// A tangled file's path and the text it has on disk.
 pub const FileText = struct { path: []const u8, text: []const u8 };
 
-const MemoryFs = struct {
+pub const MemoryFs = struct {
     docs: []const Document,
     texts: []const []const u8,
 

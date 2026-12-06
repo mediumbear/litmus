@@ -1,0 +1,11 @@
+wrote sample/main.zig
+doc/g.adoc:5  engine/loop.zig:-  stale
+doc/g.adoc:5  engine/loop.zig  (quote)  4 lines
+doc/g.adoc:16  sample/main.zig  (file root)  3 lines
+in sync, and quotes are stale: untangling
+refreshed 1 quote
+needs prose: doc/g.adoc:5 (quote of engine/loop.zig) changed
+next: write prose for the 1 quote listed above, then run litmus check
+doc/g.adoc:5  engine/loop.zig:1  fresh
+in sync
+next: nothing

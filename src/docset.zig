@@ -20,7 +20,14 @@ pub const Set = struct {
     blocks: []const Block,
     /// Whether any document of the set is a companion (R1).
     companion: bool = false,
+    /// Every quote of the set in reading order (Q1), with its path joined to its document's.
+    quotes: []const types.Quote = &.{},
+    /// The labeled blocks and the quotes together, in reading order, for `litmus blocks` (B1).
+    listed: []const Listed = &.{},
 };
+
+/// A labeled block or a quote, by its index in the set's `blocks` or `quotes`.
+pub const Listed = union(enum) { block: u32, quote: u32 };
 
 /// `.adoc`, `.asciidoc` and `.asc` are asciidoc, and `.md` is Markdown.
 pub fn formatOf(path: []const u8) ?types.Format {
@@ -65,6 +72,8 @@ const Loader = struct {
     diags: *Diagnostics,
     docs: std.ArrayList(Document) = .empty,
     blocks: std.ArrayList(Block) = .empty,
+    quotes: std.ArrayList(types.Quote) = .empty,
+    listed: std.ArrayList(Listed) = .empty,
     /// The documents of the set by path, with whether they are still being read.
     seen: std.StringHashMapUnmanaged(Seen) = .empty,
     /// The style files already found to exist (C12).
@@ -115,12 +124,26 @@ const Loader = struct {
         self.docs.items[index].style = style;
         self.docs.items[index].companion = parsed.companion;
         if (parsed.companion) self.companion = true;
+        // Blocks, quotes and includes, in the order of the document.
         var b: usize = 0;
+        var q: usize = 0;
         var i: usize = 0;
-        while (b < parsed.blocks.len or i < parsed.includes.len) {
-            if (i == parsed.includes.len or (b < parsed.blocks.len and parsed.blocks[b].first_line < parsed.includes[i].line)) {
+        const end = std.math.maxInt(u32);
+        while (b < parsed.blocks.len or q < parsed.quotes.len or i < parsed.includes.len) {
+            const block_at = if (b < parsed.blocks.len) parsed.blocks[b].first_line else end;
+            const quote_at = if (q < parsed.quotes.len) parsed.quotes[q].first_line else end;
+            const include_at = if (i < parsed.includes.len) parsed.includes[i].line else end;
+            if (block_at < quote_at and block_at < include_at) {
+                try self.listed.append(self.arena, .{ .block = @intCast(self.blocks.items.len) });
                 try self.blocks.append(self.arena, parsed.blocks[b]);
                 b += 1;
+            } else if (quote_at < include_at) {
+                // Q1: the path is relative to the document, like an include.
+                var quote = parsed.quotes[q];
+                quote.path = try joinPath(self.arena, self.docs.items[index].dir, quote.written);
+                try self.listed.append(self.arena, .{ .quote = @intCast(self.quotes.items.len) });
+                try self.quotes.append(self.arena, quote);
+                q += 1;
             } else {
                 const include = parsed.includes[i];
                 i += 1;
@@ -142,7 +165,7 @@ pub fn load(arena: Allocator, fs: anytype, paths: []const []const u8, diags: *Di
     };
     var loader: Loader = .{ .arena = arena, .fs = fs, .read = Thunk.read, .diags = diags };
     for (paths) |path| try loader.visit(try joinPath(arena, "", path), null, null);
-    return .{ .docs = loader.docs.items, .blocks = loader.blocks.items, .companion = loader.companion };
+    return .{ .docs = loader.docs.items, .blocks = loader.blocks.items, .companion = loader.companion, .quotes = loader.quotes.items, .listed = loader.listed.items };
 }
 
 // Tests ----------------------------------------------------------------------
@@ -188,6 +211,28 @@ test "L6: includes are followed at their position, depth first, relative to the 
     for (docs, set.docs) |w, doc| try t.expectEqualStrings(w, doc.path);
     try t.expectEqual(types.Format.markdown, set.docs[4].format);
     try t.expectEqual(2, set.blocks[2].label.doc);
+}
+
+test "Q1: quotes are in reading order, with paths relative to their document" {
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var fs: MemoryFs = .{ .files = &.{
+        .{ "book/main.adoc", "… :quote: ../src/a.zig\n----\nx\n----\ninclude::part/one.adoc[]\n… :file: m\n----\n----\n" },
+        .{ "book/part/one.adoc", "… :quote: b.zig\n----\ny\n----\n" },
+    } };
+    var diags = Diagnostics.init(a);
+    const set = try load(a, &fs, &.{"book/main.adoc"}, &diags);
+    try t.expectEqual(0, diags.list.items.len);
+    try t.expectEqual(2, set.quotes.len);
+    try t.expectEqualStrings("src/a.zig", set.quotes[0].path);
+    try t.expectEqualStrings("../src/a.zig", set.quotes[0].written);
+    try t.expectEqualStrings("book/part/b.zig", set.quotes[1].path);
+    try t.expectEqual(1, set.quotes[1].doc);
+    try t.expectEqual(3, set.listed.len);
+    try t.expectEqual(Listed{ .quote = 0 }, set.listed[0]);
+    try t.expectEqual(Listed{ .quote = 1 }, set.listed[1]);
+    try t.expectEqual(Listed{ .block = 0 }, set.listed[2]);
 }
 
 test "C10: a document that includes itself, directly or through others" {

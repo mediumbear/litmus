@@ -57,7 +57,7 @@ const Command = types.Command;
 const Diagnostics = types.Diagnostics;
 ----
 
-Its result has four parts. A document's blocks are in order, and so are its `include::` lines, each with the line it is on. Then the style file the document names, if any (L10), with its line for a message, and whether the document is a companion (L11). The document set (chapter 4) merges the two, so that an included document's blocks land at the include's place in the reading order (L6).
+Its result has four parts. A document's blocks are in order, and so are its `include::` lines, each with the line it is on. Then the style file the document names, if any (L10), with its line for a message, and whether the document is a companion (L11). The document set (chapter 4) merges the two, so that an included document's blocks land at the include's place in the reading order (L6). Last come the quotes (Q1), apart from the blocks, since tangle never reads them. Their paths are still as the labels write them: only the set knows the document's directory, which they are relative to.
 
 `blank` is what separates the words of a label. It includes `\r`, so that a document with Windows line ends does not leave a carriage return on a name.
 
@@ -77,6 +77,9 @@ pub const Parsed = struct {
     style: ?Include = null,
     /// Whether the document says `:litmus-companion:` (L11).
     companion: bool = false,
+    /// The quotes (Q1), in the order of the document. Their `path` is still as written:
+    /// the document set joins it to the document's directory.
+    quotes: []const types.Quote = &.{},
 };
 
 const blank = " \t\r";
@@ -123,24 +126,36 @@ pub fn normalizePath(arena: Allocator, path: []const u8) ![]const u8 {
 
 === Labels
 
-A document command is `… name :file: path`, or `… :file: path` for the root of a file, and may end with `:executable:` (L1, L9). The text after the ellipsis is cut into words at blanks. A word that begins and ends with a colon is an attribute. `:file:` and `:executable:` are the ones that mean something; any other is C11.
+A document command is `… name :file: path`, or `… :file: path` for the root of a file, and may end with `:executable:` (L1, L9). The text after the ellipsis is cut into words at blanks. A word that begins and ends with a colon is an attribute. `:file:`, `:executable:` and `:quote:` are the ones that mean something; any other is C11.
 
 Only whole words count, so `a:file:b` is part of a name. The name is the text before `:file:`, trimmed, and may hold spaces. The path is the text after `:file:`, up to the next attribute.
 
-`parseLabel` reads the whole text and reports what it finds wrong, C11 for the shape and C7 for the path. It returns null for any label that is broken, so that the caller drops the label.
+A quote's label is `… :quote: path` (Q1). It has no name and no `:executable:`, and its path is not a `:file:` path: it names a file the document reads, relative to the document, like an include. So it may go up with `..`, and `quotePathProblem` asks only that it is there, relative, and free of tabs.
+
+`parseLabel` reads the whole text and reports what it finds wrong, C11 for the shape and C7 for the path. It returns null for any label that is broken, so that the caller drops the label. `quote` in its result says which kind of label it read.
 
 … labels :file: parse.zig
 [source,zig]
 ----
-const ParsedLabel = struct { name: ?[]const u8, path: []const u8, executable: bool };
+const ParsedLabel = struct { name: ?[]const u8, path: []const u8, executable: bool, quote: bool = false };
+
+/// Why a quote's path breaks Q1, or null if it is fine. Unlike a `:file:` path it may go
+/// up with `..`, as an include may (L6).
+fn quotePathProblem(path: []const u8) ?[]const u8 {
+    if (path.len == 0) return "the quote's path is empty";
+    if (path[0] == '/') return "the quote's path must be relative";
+    if (std.mem.indexOfScalar(u8, path, '\t') != null) return "the path has a tab";
+    return null;
+}
 
 fn isAttribute(word: []const u8) bool {
     return word.len >= 3 and word[0] == ':' and word[word.len - 1] == ':';
 }
 
-/// Reads the text of a document command (L1, L9). Reports C11 and C7 itself.
+/// Reads the text of a document command (L1, L9, Q1). Reports C11 and C7 itself.
 fn parseLabel(diags: *Diagnostics, doc: u32, line: u32, text: []const u8) !?ParsedLabel {
     var file_at: ?usize = null; // where the text after `:file:` starts
+    var quote_at: ?usize = null; // where the text after `:quote:` starts
     var file_start: usize = 0;
     var path_end: usize = text.len;
     var executable = false;
@@ -154,8 +169,8 @@ fn parseLabel(diags: *Diagnostics, doc: u32, line: u32, text: []const u8) !?Pars
         if (!isAttribute(word)) continue;
         … label attributes
     }
-    const at = file_at orelse {
-        if (ok) try diags.add(doc, line, "C11: the label has no :file:", .{});
+    const at = file_at orelse quote_at orelse {
+        if (ok) try diags.add(doc, line, "C11: the label has no :file: and no :quote:", .{});
         return null;
     };
     if (!ok) return null;
@@ -164,35 +179,56 @@ fn parseLabel(diags: *Diagnostics, doc: u32, line: u32, text: []const u8) !?Pars
 }
 ----
 
-Each attribute word is checked as it is found. `:file:` is remembered, with where the path starts, and a second one is an error. `:executable:` is only meaningful after `:file:`. Any attribute ends the path, so the path of `a :file: x.zig :executable:` is `x.zig`.
+Each attribute word is checked as it is found. `:file:` is remembered, with where the path starts, and a second one is an error. `:executable:` is only meaningful after `:file:`. Any attribute ends the path, so the path of `a :file: x.zig :executable:` is `x.zig`. `:quote:` is taken the way `:file:` is, and a label may have only one of the two. `:executable:` on a quote is C11, since only a file root is written.
 
 … label attributes :file: parse.zig
 [source,zig]
 ----
-if (std.mem.eql(u8, word, ":file:")) {
-    if (file_at != null) {
-        try diags.add(doc, line, "C11: the label has :file: twice", .{});
+const is_file = std.mem.eql(u8, word, ":file:");
+if (is_file or std.mem.eql(u8, word, ":quote:")) {
+    if (file_at != null or quote_at != null) {
+        if ((file_at != null) == is_file) {
+            try diags.add(doc, line, "C11: the label has {s} twice", .{word});
+        } else {
+            try diags.add(doc, line, "C11: the label has both :file: and :quote:", .{});
+        }
         ok = false;
     } else {
-        file_at = i;
+        if (is_file) file_at = i else quote_at = i;
         file_start = start;
     }
 } else if (std.mem.eql(u8, word, ":executable:") and file_at != null) {
     executable = true;
     path_end = @min(path_end, start);
-} else {
-    try diags.add(doc, line, "C11: the label has the attribute {s}, and only :file: and :executable: are allowed", .{word});
+} else if (std.mem.eql(u8, word, ":executable:") and quote_at != null) {
+    try diags.add(doc, line, "C11: a quote's label has :executable:, which is for a file root", .{});
     ok = false;
-    if (file_at != null) path_end = @min(path_end, start);
+} else {
+    try diags.add(doc, line, "C11: the label has the attribute {s}, and only :file:, :executable: and :quote: are allowed", .{word});
+    ok = false;
+    if (file_at != null or quote_at != null) path_end = @min(path_end, start);
 }
 ----
 
-When the words are read, the name and the path are cut out. A name may not start with a colon (L1), and the path has to pass `pathProblem`.
+When the words are read, the name and the path are cut out. A quote's label is done first: it must have no name, and its path has to pass `quotePathProblem`. For any other label, a name may not start with a colon (L1), and the path has to pass `pathProblem`.
 
 … label name and path :file: parse.zig
 [source,zig]
 ----
 const name = std.mem.trim(u8, text[0..file_start], blank);
+if (quote_at != null) {
+    // Q1: a quote has a path and nothing else.
+    if (name.len > 0) {
+        try diags.add(doc, line, "C11: a quote's label has a name", .{});
+        return null;
+    }
+    const path = std.mem.trim(u8, text[at..path_end], blank);
+    if (quotePathProblem(path)) |problem| {
+        try diags.add(doc, line, "C7: {s}", .{problem});
+        return null;
+    }
+    return .{ .name = null, .path = path, .executable = false, .quote = true };
+}
 if (name.len > 0 and name[0] == ':') {
     try diags.add(doc, line, "C11: a name may not start with ':'", .{});
     return null;
@@ -229,6 +265,7 @@ fn includePath(line: []const u8) ?[]const u8 {
 pub fn parse(arena: Allocator, doc_index: u32, doc: Document, diags: *Diagnostics) !Parsed {
     var scanner = scan.Scanner.init(doc.format);
     var blocks: std.ArrayList(Block) = .empty;
+    var quotes: std.ArrayList(types.Quote) = .empty;
     var includes: std.ArrayList(Include) = .empty;
 
     … parse state
@@ -254,13 +291,13 @@ pub fn parse(arena: Allocator, doc_index: u32, doc: Document, diags: *Diagnostic
         }
     }
     … the end of the document
-    return .{ .blocks = try blocks.toOwnedSlice(arena), .includes = try includes.toOwnedSlice(arena), .style = style, .companion = companion };
+    return .{ .blocks = try blocks.toOwnedSlice(arena), .includes = try includes.toOwnedSlice(arena), .style = style, .companion = companion, .quotes = try quotes.toOwnedSlice(arena) };
 }
 ----
 
 The directory entry applies to the whole document, so it is remembered (L8), and so are the style (L10) and the companion mark (L11). `dir_seen` and `command_seen` are for C8: an entry may come once, and before the first document command.
 
-A document command waits in `pending` until the next block opens and takes it. While a block is open, `block_label` holds its label, or null for an illustration, and `commands` collects its excerpt commands.
+A document command waits in `pending` until the next block opens and takes it. While a block is open, `block_label` holds its label, or null for an illustration, and `commands` collects its excerpt commands. A quote's label waits in `pending_quote` instead, and holds only its line and path, and `block_quote` is the label of an open quote.
 
 … parse state :file: parse.zig
 [source,zig]
@@ -273,11 +310,14 @@ var companion = false;
 
 var pending: ?Label = null;
 var block_label: ?Label = null;
+// A quote's label, waiting for its block, and the label of the open quote (Q1).
+var pending_quote: ?Include = null;
+var block_quote: ?Include = null;
 var block_open: usize = 0; // the index of the line that opened the block
 var commands: std.ArrayList(Command) = .empty;
 ----
 
-Lines in and around code blocks come first. When a block opens, it takes the pending label, if there is one. A block without one is an illustration (L5): it is shown, never tangled, and the parser ignores what is inside.
+Lines in and around code blocks come first. When a block opens, it takes the pending label or the pending quote, if there is one. A block without either is an illustration (L5): it is shown, never tangled, and the parser ignores what is inside.
 
 … a block opens :file: parse.zig
 [source,zig]
@@ -285,7 +325,9 @@ Lines in and around code blocks come first. When a block opens, it takes the pen
 .open => {
     block_open = index;
     block_label = pending;
+    block_quote = pending_quote;
     pending = null;
+    pending_quote = null;
     commands = .empty;
     continue;
 },
@@ -293,15 +335,17 @@ Lines in and around code blocks come first. When a block opens, it takes the pen
 
 Inside a labeled block, a line that is a Litmus command is an excerpt command (L4). Its position in the block, its indent and its name are recorded. The name is trimmed, so that a stray space or `\r` does not change which excerpt it means.
 
-An `include::` line inside a labeled block is C7: Asciidoctor would paste the file into the block on the page, but tangle would not, and the page and the code would differ.
+An `include::` line inside a labeled block is C7: Asciidoctor would paste the file into the block on the page, but tangle would not, and the page and the code would differ. The same holds in a quote. A Litmus command in a quote is an elision (Q3), not an excerpt command, and the quote's code reads it when it looks for the quote (chapter 12).
 
 … a line of code :file: parse.zig
 [source,zig]
 ----
 .code => {
-    if (block_label == null) continue;
+    if (block_label == null and block_quote == null) continue;
     if (doc.format == .asciidoc and std.mem.startsWith(u8, line, "include::")) {
         try diags.add(doc_index, n, "C7: an include inside a labeled block", .{});
+    } else if (block_quote != null) {
+        // Q3: in a quote, a Litmus command is an elision, read when the quote is found.
     } else if (scan.commandOf(line)) |command| {
         const name = std.mem.trim(u8, command.text, blank);
         try commands.append(arena, .{ .index = @intCast(index - block_open - 1), .indent = command.indent, .name = name });
@@ -310,7 +354,7 @@ An `include::` line inside a labeled block is C7: Asciidoctor would paste the fi
 },
 ----
 
-When the block closes, a labeled one is complete. Its lines are a slice of the document's lines, so no text is copied.
+When the block closes, a labeled one is complete. Its lines are a slice of the document's lines, so no text is copied. A quote is complete in the same way, with its path as written in both of its fields, until the document set joins one of them to the document's directory.
 
 … a block closes :file: parse.zig
 [source,zig]
@@ -324,12 +368,23 @@ When the block closes, a labeled one is complete. Its lines are a slice of the d
             .commands = try commands.toOwnedSlice(arena),
         });
     }
+    if (block_quote) |label| {
+        try quotes.append(arena, .{
+            .doc = doc_index,
+            .line = label.line,
+            .written = label.path,
+            .path = label.path,
+            .first_line = @intCast(block_open + 2),
+            .lines = doc.lines[block_open + 1 .. index],
+        });
+    }
     block_label = null;
+    block_quote = null;
     continue;
 },
 ----
 
-Outside blocks, attribute and title lines are skipped, since they may sit between a label and its block (L2). Any other line ends the wait. If a label is still pending, nothing came between it and this line that could be its block, and that is C5.
+Outside blocks, attribute and title lines are skipped, since they may sit between a label and its block (L2). Any other line ends the wait. If a label or a quote's label is still pending, nothing came between it and this line that could be its block, and that is C5.
 
 … a label waits for its block :file: parse.zig
 [source,zig]
@@ -339,9 +394,13 @@ if (pending) |label| {
     try diags.add(doc_index, label.line, "C5: the label is not followed by a code block", .{});
     pending = null;
 }
+if (pending_quote) |label| {
+    try diags.add(doc_index, label.line, "C5: the label is not followed by a code block", .{});
+    pending_quote = null;
+}
 ----
 
-A document command is parsed into a label, and goes to `pending`. The full path of its file is built here, with the document's directory in front (L8). If the label is wrong, the diagnostics are already made, and the loop goes on to the next line.
+A document command is parsed into a label, and goes to `pending`, or to `pending_quote` for a quote, whose path the directory does not touch. The full path of a file is built here, with the document's directory in front (L8). If the label is wrong, the diagnostics are already made, and the loop goes on to the next line.
 
 … a document command :file: parse.zig
 [source,zig]
@@ -350,6 +409,10 @@ A document command is parsed into a label, and goes to `pending`. The full path 
     command_seen = true;
     const command = scan.commandOf(line).?;
     const parsed = (try parseLabel(diags, doc_index, n, command.text)) orelse continue;
+    if (parsed.quote) {
+        pending_quote = .{ .line = n, .path = parsed.path };
+        continue;
+    }
     const file = if (litmus_dir.len == 0)
         try normalizePath(arena, parsed.path)
     else
@@ -426,12 +489,13 @@ The companion mark (L11) has no value. It may come once, before the first docume
 },
 ----
 
-At the end of the document, a label still waiting is C5, and a block still open is C6. The last label might be the final line, so the check is needed after the loop too.
+At the end of the document, a label or a quote's label still waiting is C5, and a block still open is C6. The last label might be the final line, so the check is needed after the loop too.
 
 … the end of the document :file: parse.zig
 [source,zig]
 ----
 if (pending) |label| try diags.add(doc_index, label.line, "C5: the label is not followed by a code block", .{});
+if (pending_quote) |label| try diags.add(doc_index, label.line, "C5: the label is not followed by a code block", .{});
 if (scanner.inCodeBlock()) try diags.add(doc_index, @intCast(block_open + 1), "C6: the code block is never closed", .{});
 ----
 
@@ -477,7 +541,7 @@ fn run(arena: Allocator, format: types.Format, text: []const u8) !Result {
 }
 ----
 
-Labels: the forms of L1, `:executable:` (L9), and what C11 rejects. The last test of the three also shows a near miss: attribute-like text that is not a whole word is just a name.
+Labels: the forms of L1, `:executable:` (L9), and what C11 rejects. The third test also shows a near miss: attribute-like text that is not a whole word is just a name. The last test is the quote's label (Q1): it gives a quote and not a block, keeps its elision out of the excerpt commands, and refuses a name, `:executable:`, `:file:` beside it, a second `:quote:`, and a bad path. A quote's label waits for its block like any other (C5), in Markdown too.
 
 … label tests :file: parse.zig
 [source,zig]
@@ -532,6 +596,34 @@ test "C11: no :file:, another attribute, a repeated :file:, a name starting with
     const r = try run(a, .asciidoc, "… a:file:b :file: x\n----\n----\n");
     try r.expectNoDiags();
     try t.expectEqualStrings("a:file:b", r.parsed.blocks[0].label.name.?);
+}
+
+test "Q1, Q3, C11, C7: a quote's label, its block, and its elisions" {
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const r = try run(a, .asciidoc, "… :quote: ../src/a.zig\n[source,zig]\n----\nfn a() {\n    … the body\n}\n----\n… :file: x\n----\n----\n");
+    try r.expectNoDiags();
+    try t.expectEqual(1, r.parsed.quotes.len);
+    try t.expectEqual(1, r.parsed.blocks.len);
+    const q = r.parsed.quotes[0];
+    try t.expectEqualStrings("../src/a.zig", q.written);
+    try t.expectEqual(1, q.line);
+    try t.expectEqual(4, q.first_line);
+    try t.expectEqual(3, q.lines.len);
+    // The elision is not an excerpt command, so nothing names an excerpt.
+    try t.expectEqual(0, r.parsed.blocks[0].commands.len);
+    try (try run(a, .asciidoc, "… name :quote: a.zig\n----\n----\n")).expectDiag(1, "has a name");
+    try (try run(a, .asciidoc, "… :quote: a.zig :executable:\n----\n----\n")).expectDiag(1, ":executable:");
+    try (try run(a, .asciidoc, "… :quote: a.zig :file: b\n----\n----\n")).expectDiag(1, "both");
+    try (try run(a, .asciidoc, "… :quote: a :quote: b\n----\n----\n")).expectDiag(1, "twice");
+    try (try run(a, .asciidoc, "… :quote: /abs.zig\n----\n----\n")).expectDiag(1, "C7");
+    try (try run(a, .asciidoc, "… :quote:\n----\n----\n")).expectDiag(1, "C7");
+    try (try run(a, .asciidoc, "… :quote: a.zig\n\n")).expectDiag(1, "C5");
+    // M2: in Markdown too.
+    const md = try run(a, .markdown, "… :quote: a.zig\n```zig\nx\n```\n");
+    try md.expectNoDiags();
+    try t.expectEqual(1, md.parsed.quotes.len);
 }
 ----
 

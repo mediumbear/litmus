@@ -1,0 +1,28 @@
+book vm
+the files changed: untangling
+changed 0 lines, removed 0 lines, added 1 line, in 1 document
+needs prose: doc/vm/book.adoc:5 (file root of src/vm.zig) grew by 1 line
+placed at a boundary: src/vm.zig:3 went after "… dispatch" at doc/vm/book.adoc:9
+next: write prose for the 1 block listed above, then run litmus check
+book guide
+in sync, and quotes are stale: untangling
+refreshed 1 quote
+needs prose: doc/guide/book.adoc:5 (quote of src/vm.zig) changed
+next: write prose for the 1 quote listed above, then run litmus check
+book notes
+the files changed: untangling
+changed 0 lines, removed 0 lines, added 1 line, in 1 document
+needs prose: doc/notes/book.md:4 (file root of src/vm.zig) grew by 1 line
+next: write prose for the 1 block listed above, then run litmus check
+book vm
+in sync
+next: nothing
+book guide
+in sync
+next: nothing
+book notes
+in sync
+next: nothing
+book vm
+book guide
+book notes

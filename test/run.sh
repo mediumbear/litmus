@@ -166,6 +166,7 @@ cases() {
   done
   echo "cases: $count run"
   watch_tests
+  shelf_watch_tests
   speed
 }
 
@@ -242,6 +243,46 @@ watch_tests() {
   wait "$pid" 2> /dev/null
 }
 
+# Watch with no documents in a project with a shelf watches every book, the files they quote,
+# and the shelf itself (K7, W2).
+shelf_watch_tests() {
+  local sandbox=$work/shelf-watch log=$work/shelf-watch.log pid
+  rm -rf "$sandbox" && mkdir -p "$sandbox"
+  printf '%s\n' 'vm  vm.adoc' 'guide  guide.adoc' > "$sandbox/litmus.shelf"
+  printf '%s\n' '… :file: vm.txt' '----' 'push' 'pop' '----' > "$sandbox/vm.adoc"
+  printf '%s\n' '… :file: hello.txt' '----' 'hello' '----' '' '… :quote: vm.txt' '----' 'push' 'pop' '----' > "$sandbox/guide.adoc"
+  (cd "$sandbox" && "$litmus" watch --interval 50 > "$log" 2>&1) &
+  pid=$!
+
+  # K7: sync runs at the start over every book.
+  wait_for "$log" "wrote vm.txt" 1 || fail shelf-watch "vm was not tangled at the start: $(cat "$log")"
+  wait_for "$log" "wrote hello.txt" 1 || fail shelf-watch "guide was not tangled at the start: $(cat "$log")"
+  [ -f "$sandbox/.litmus/maps/vm" ] && [ -f "$sandbox/.litmus/maps/guide" ] || fail shelf-watch "the books' maps are missing"
+  # Watch takes note of the files once the run is over.
+  sleep 0.3
+
+  # One book's file is saved, and its document takes the change.
+  printf 'hello, world\n' > "$sandbox/hello.txt"
+  wait_for "$log" "changed: hello.txt" 1 || fail shelf-watch "no run after hello.txt changed: $(cat "$log")"
+  wait_for "$log" "the files changed: untangling" 1 || fail shelf-watch "no untangle: $(cat "$log")"
+  grep -q '^hello, world$' "$sandbox/guide.adoc" || fail shelf-watch "the change did not reach guide.adoc"
+
+  # W2, Q5: the file that the guide quotes changes, through its own book, and the quote follows.
+  printf 'push\npop all\n' > "$sandbox/vm.txt"
+  wait_for "$log" "changed: vm.txt" 1 || fail shelf-watch "no run after vm.txt changed: $(cat "$log")"
+  wait_for "$log" "refreshed 1 quote" 1 || fail shelf-watch "the quote was not refreshed: $(cat "$log")"
+  grep -q '^pop all$' "$sandbox/guide.adoc" || fail shelf-watch "the quote did not follow vm.txt"
+  grep -q '^pop all$' "$sandbox/vm.adoc" || fail shelf-watch "the change did not reach vm.adoc"
+
+  # K7: a book added to the shelf is watched from then on.
+  printf '%s\n' '… :file: app.txt' '----' 'app' '----' > "$sandbox/app.adoc"
+  printf 'app  app.adoc\n' >> "$sandbox/litmus.shelf"
+  wait_for "$log" "wrote app.txt" 1 || fail shelf-watch "the new book was not tangled: $(cat "$log")"
+
+  kill "$pid" 2> /dev/null
+  wait "$pid" 2> /dev/null
+}
+
 # Tangling 100,000 lines of code is timed, and the time is reported.
 speed() {
   local big=$work/big
@@ -274,6 +315,8 @@ speed() {
 # The fixed point: the book tangles to the repository, a Litmus built from that tangles it again.
 self() {
   local book=doc/implementation.adoc one=$work/one two=$work/two
+  # The book is a book of the shelf, so its map is the book's (K4).
+  map=.litmus/maps/implementation
   (cd "$root" && "$litmus" tangle -o "$one" "$book") || fail self "the book does not tangle"
   compare_with_repo self-one "$one"
   # What `litmus setup` carries is not in the book, but the build embeds it (H2).
@@ -290,7 +333,7 @@ compare_with_repo() {
   while IFS=$'\t' read -r first path _; do
     [ "$first" = file ] || continue
     cmp -s "$2/$path" "$root/$path" || fail "$1" "$path differs from the repository"
-  done < "$2/.litmus/map"
+  done < "$2/$map"
 }
 
 case $mode in

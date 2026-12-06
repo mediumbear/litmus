@@ -17,25 +17,32 @@ const marks = @import("marks.zig");
 const assemble = @import("assemble.zig");
 const setup = @import("setup.zig");
 const live = @import("live.zig");
+const quote = @import("quote.zig");
+const shelf = @import("shelf.zig");
+const scan = @import("scan.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
 const usage =
-    \\Usage: litmus tangle [-o DIR] [--force] DOCUMENT...
-    \\       litmus check [-o DIR] DOCUMENT...
+    \\Usage: litmus tangle [-o DIR] [--force] [-b ID]... [DOCUMENT...]
+    \\       litmus check [-o DIR] [-b ID]... [DOCUMENT...]
     \\       litmus where [-o DIR] [DOCUMENT] FILE:LINE
     \\       litmus guide
-    \\       litmus init [-o DIR] DOCUMENT...
-    \\       litmus untangle [-o DIR] [-f FILE]... [--force] DOCUMENT...
-    \\       litmus sync [-o DIR] DOCUMENT...
-    \\       litmus watch [-o DIR] [--interval MS] [--live PAGES [--port PORT] [--weave COMMAND]] DOCUMENT...
+    \\       litmus init [-o DIR] [DOCUMENT...]
+    \\       litmus untangle [-o DIR] [-f FILE]... [--force] [-b ID]... [DOCUMENT...]
+    \\       litmus sync [-o DIR] [-b ID]... [DOCUMENT...]
+    \\       litmus watch [-o DIR] [--interval MS] [--live PAGES [--port PORT] [--weave COMMAND]] [-b ID]... [DOCUMENT...]
     \\       litmus selection [-o DIR]
-    \\       litmus style DOCUMENT...
-    \\       litmus blocks [--changed] DOCUMENT...
+    \\       litmus style [-b ID]... [DOCUMENT...]
+    \\       litmus blocks [--changed] [-b ID]... [DOCUMENT...]
+    \\       litmus quotes [-b ID]... [DOCUMENT...]
+    \\       litmus shelf
     \\       litmus assemble SKELETON TEMPLATE OUTPUT
     \\       litmus setup
     \\       litmus adopt [-o DIR] [--companion] [--style FILE] [--diff FILE] DOCUMENT PATH...
+    \\
+    \\With a litmus.shelf, a command given no documents acts on every book of the shelf.
     \\
 ;
 
@@ -69,10 +76,18 @@ const Options = struct {
     /// For blocks: only the blocks that mark changes (B1).
     changed: bool = false,
     positional: []const []const u8 = &.{},
+    /// The books picked with `-b` (K3).
+    books: []const []const u8 = &.{},
+    /// The book the command acts on, when it acts on a book of a shelf (K3), and the path
+    /// of the map in the folder that holds it (K4).
+    book: ?[]const u8 = null,
+    map_file: []const u8 = output.map_path,
+    /// Whether the command acts on the whole shelf, not on a book it was given (K3).
+    whole_shelf: bool = false,
 };
 
 /// Which options a command takes besides `-o DIR`.
-const Allowed = struct { force: bool = false, files: bool = false, interval: bool = false, adopt: bool = false, changed: bool = false, live: bool = false };
+const Allowed = struct { force: bool = false, files: bool = false, interval: bool = false, adopt: bool = false, changed: bool = false, live: bool = false, books: bool = false };
 
 /// Reads `-o DIR`, and `--force` and `-f FILE` when allowed. Prints the problem and returns
 /// null on a usage error.
@@ -80,6 +95,7 @@ fn parseOptions(ctx: Context, args: []const []const u8, allowed: Allowed) !?Opti
     var options: Options = .{};
     var positional: std.ArrayList([]const u8) = .empty;
     var files: std.ArrayList([]const u8) = .empty;
+    var books: std.ArrayList([]const u8) = .empty;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -133,6 +149,13 @@ fn parseOptions(ctx: Context, args: []const []const u8, allowed: Allowed) !?Opti
                 return null;
             }
             options.port = port;
+        } else if (allowed.books and std.mem.eql(u8, arg, "-b")) {
+            i += 1;
+            if (i == args.len) {
+                try ctx.err.writeAll("litmus: -b needs the id of a book\n");
+                return null;
+            }
+            try books.append(ctx.arena, args[i]);
         } else if (allowed.files and std.mem.eql(u8, arg, "-f")) {
             i += 1;
             if (i == args.len) {
@@ -149,6 +172,7 @@ fn parseOptions(ctx: Context, args: []const []const u8, allowed: Allowed) !?Opti
     }
     options.positional = positional.items;
     options.files = files.items;
+    options.books = books.items;
     return options;
 }
 
@@ -166,6 +190,8 @@ const Built = struct {
     files: []const tangle.Tangled,
     /// Whether the set is a companion of the code (R1).
     companion: bool = false,
+    /// The quotes of the set (Q1), which tangle never reads.
+    quotes: []const types.Quote = &.{},
 };
 
 /// N1: the line that tells an agent what to do next.
@@ -175,17 +201,18 @@ fn next(ctx: Context, comptime fmt: []const u8, args: anytype) !void {
 
 /// The map is rewritten when the documents moved without their code changing, such as when prose
 /// was written: it holds document lines (R2). Writes nothing if it is already right.
-fn refreshMap(ctx: Context, built: Built, map_dir: Io.Dir, old_text: ?[]const u8) !bool {
+fn refreshMap(ctx: Context, built: Built, map_dir: Io.Dir, map_file: []const u8, old_text: ?[]const u8) !bool {
     const new_map = try map.render(ctx.arena, built.docs, built.files);
     if (old_text) |old| if (std.mem.eql(u8, old, new_map)) return false;
-    try output.writeAtomic(ctx.io, map_dir, output.map_path, new_map, false);
+    try output.writeAtomic(ctx.io, map_dir, map_file, new_map, false);
     return true;
 }
 
 /// The directory that holds the map: `DIR`, or for a companion the directory of the first
-/// document (R2).
+/// document (R2), or the current directory for a companion that is a book of a shelf (K4).
 fn mapDirPath(options: Options, companion: bool) []const u8 {
     if (!companion) return options.out_dir;
+    if (options.book != null) return ".";
     return std.fs.path.dirname(options.positional[0]) orelse ".";
 }
 
@@ -217,7 +244,7 @@ fn buildInto(ctx: Context, documents: []const []const u8, found: ?*[]const types
     if (diags.list.items.len == 0) {
         const resolved = try resolve.resolve(ctx.arena, set.docs, set.blocks, &diags);
         if (diags.list.items.len == 0) {
-            return .{ .docs = set.docs, .files = try tangle.tangleAll(ctx.arena, resolved), .companion = set.companion };
+            return .{ .docs = set.docs, .files = try tangle.tangleAll(ctx.arena, resolved), .companion = set.companion, .quotes = set.quotes };
         }
     }
     try printDiagnostics(ctx, &diags, set.docs);
@@ -239,10 +266,152 @@ fn documentsOk(ctx: Context, documents: []const []const u8) !bool {
     return true;
 }
 
+/// The books of the shelf in the current directory (K1), and whether it is free of
+/// problems (C13), which are printed.
+const Books = struct { books: []const shelf.Book, ok: bool };
+
+/// Null when there is no shelf.
+fn readShelf(ctx: Context) !?Books {
+    const text = (output.readOrNull(ctx.io, ctx.arena, Io.Dir.cwd(), shelf.file_name) catch null) orelse return null;
+    const parsed = try shelf.parse(ctx.arena, text);
+    var ok = parsed.problems.len == 0;
+    for (parsed.problems) |p| try ctx.err.print("{s}:{d}: {s}\n", .{ shelf.file_name, p.line, p.message });
+    for (parsed.books) |book| {
+        if (docset.formatOf(book.path) == null) {
+            try ctx.err.print("{s}:{d}: C13: {s} is not a .adoc, .asciidoc, .asc or .md document\n", .{ shelf.file_name, book.line, book.path });
+            ok = false;
+        } else if (Io.Dir.cwd().statFile(ctx.io, book.path, .{})) |_| {} else |_| {
+            try ctx.err.print("{s}:{d}: C13: the main document {s} does not exist\n", .{ shelf.file_name, book.line, book.path });
+            ok = false;
+        }
+    }
+    return .{ .books = parsed.books, .ok = ok };
+}
+
+/// K3: the books a command acts on. Empty when it is given documents that are not a book's
+/// main document, so that it works as without a shelf. Null on a usage error, which is printed.
+fn pickBooks(ctx: Context, books: []const shelf.Book, options: Options) !?[]const shelf.Book {
+    if (options.positional.len > 0 and options.books.len > 0) {
+        try ctx.err.writeAll("litmus: -b picks books, and documents may not be named with it\n");
+        return null;
+    }
+    if (options.books.len > 0) {
+        const picked = try ctx.arena.alloc(shelf.Book, options.books.len);
+        for (options.books, picked) |id, *book| {
+            book.* = shelf.find(books, id) orelse {
+                try ctx.err.print("litmus: the shelf has no book {s}\n", .{id});
+                return null;
+            };
+        }
+        return picked;
+    }
+    if (options.positional.len == 0) return books;
+    if (options.positional.len == 1) {
+        if (try shelf.bookOf(ctx.arena, books, options.positional[0])) |book| return try ctx.arena.dupe(shelf.Book, &.{book});
+    }
+    return &.{};
+}
+
+/// The options for one book: its main document, and its map (K3, K4).
+fn forBook(ctx: Context, options: Options, book: shelf.Book) !Options {
+    var o = options;
+    o.positional = try ctx.arena.dupe([]const u8, &.{book.path});
+    o.books = &.{};
+    o.book = book.id;
+    o.map_file = try shelf.mapPath(ctx.arena, book.id);
+    return o;
+}
+
+/// K5, C14, C15: every book is read, and none may share a document or a file it tangles
+/// with another. Prints the problems.
+fn booksAgree(ctx: Context, books: []const shelf.Book) !bool {
+    var loaded: std.ArrayList(shelf.Loaded) = .empty;
+    for (books) |book| {
+        var diags = types.Diagnostics.init(ctx.arena);
+        var fs: DiskFs = .{ .io = ctx.io };
+        const set = try docset.load(ctx.arena, &fs, &.{book.path}, &diags);
+        try loaded.append(ctx.arena, .{ .book = book, .docs = set.docs, .blocks = set.blocks, .companion = set.companion });
+    }
+    const problems = try shelf.check(ctx.arena, loaded.items);
+    for (problems) |p| try ctx.err.print("{s}:{d}: {s}\n", .{ shelf.file_name, p.line, p.message });
+    return problems.len == 0;
+}
+
+/// K3: runs a command on each book it is for, or on the documents it is given. The exit
+/// code is the worst of the books'.
+fn forBooks(ctx: Context, options: Options, comptime run: fn (Context, Options) anyerror!u8) !u8 {
+    const books = (try readShelf(ctx)) orelse {
+        if (options.books.len > 0) {
+            try ctx.err.print("litmus: -b picks books of a shelf, and there is no {s} here\n", .{shelf.file_name});
+            return 2;
+        }
+        if (!try documentsOk(ctx, options.positional)) return 2;
+        return run(ctx, options);
+    };
+    if (!books.ok) return 1;
+    const picked = (try pickBooks(ctx, books.books, options)) orelse return 2;
+    if (picked.len == 0) {
+        if (!try documentsOk(ctx, options.positional)) return 2;
+        return run(ctx, options);
+    }
+    if (!try booksAgree(ctx, books.books)) return 1;
+    var worst: u8 = 0;
+    for (picked) |book| {
+        if (picked.len > 1) try ctx.out.print("book {s}\n", .{book.id});
+        var o = try forBook(ctx, options, book);
+        o.whole_shelf = options.positional.len == 0 and options.books.len == 0;
+        // What a book prints stays under its heading, on both streams.
+        try ctx.out.flush();
+        worst = @max(worst, try run(ctx, o));
+        try ctx.out.flush();
+        try ctx.err.flush();
+    }
+    return worst;
+}
+
+/// K8: one line per book: its id, its main document, and its title.
+fn shelfCommand(ctx: Context, args: []const []const u8) !u8 {
+    const options = (try parseOptions(ctx, args, .{})) orelse return 2;
+    if (options.positional.len > 0) {
+        try ctx.err.writeAll(usage);
+        return 2;
+    }
+    const books = (try readShelf(ctx)) orelse {
+        try ctx.err.print("litmus: there is no {s} here\n", .{shelf.file_name});
+        return 1;
+    };
+    for (books.books) |book| {
+        const text = output.readOrNull(ctx.io, ctx.arena, Io.Dir.cwd(), book.path) catch null;
+        const lines_of = if (text) |bytes| try scan.splitLines(ctx.arena, bytes) else &.{};
+        const format = docset.formatOf(book.path) orelse .asciidoc;
+        try ctx.out.print("{s}  {s}  {s}\n", .{ book.id, book.path, shelf.title(format, lines_of) orelse "(no title)" });
+    }
+    return if (books.ok) 0 else 1;
+}
+
 fn tangleCommand(ctx: Context, args: []const []const u8) !u8 {
-    const options = (try parseOptions(ctx, args, .{ .force = true })) orelse return 2;
-    if (!try documentsOk(ctx, options.positional)) return 2;
+    const options = (try parseOptions(ctx, args, .{ .force = true, .books = true })) orelse return 2;
+    return forBooks(ctx, options, tangleWith);
+}
+
+fn tangleWith(ctx: Context, options: Options) !u8 {
     const built = (try build(ctx, options.positional)) orelse return 1;
+    if (built.companion and options.whole_shelf) {
+        // K3: tangling the shelf passes over a companion, and brings its map up to date
+        // when its code is the files' (R2), so that sync knows the direction later.
+        var dir = Io.Dir.cwd().openDir(ctx.io, options.out_dir, .{}) catch return 0;
+        defer dir.close(ctx.io);
+        const differences = try compare.compare(ctx.io, ctx.arena, dir, built.docs, built.files);
+        if (differences.len == 0) {
+            try Io.Dir.cwd().createDirPath(ctx.io, mapDirPath(options, true));
+            var map_dir = try Io.Dir.cwd().openDir(ctx.io, mapDirPath(options, true), .{});
+            defer map_dir.close(ctx.io);
+            const old = try output.readOrNull(ctx.io, ctx.arena, map_dir, options.map_file);
+            if (try refreshMap(ctx, built, map_dir, options.map_file, old)) try ctx.out.writeAll("updated the map\n");
+        }
+        try ctx.out.writeAll("a companion of the code: not tangled (R3)\n");
+        return 0;
+    }
     if (built.companion) {
         try ctx.err.writeAll("R3: the documents are a companion of the code, and never write to it\n");
         try next(ctx, "use litmus check to compare, and litmus untangle to take changes from the code", .{});
@@ -254,10 +423,10 @@ fn tangleCommand(ctx: Context, args: []const []const u8) !u8 {
     var dir = try cwd.openDir(ctx.io, options.out_dir, .{});
     defer dir.close(ctx.io);
     const map_text = try map.render(ctx.arena, built.docs, built.files);
-    const outcome = try output.write(ctx.io, ctx.arena, dir, built.files, map_text, options.force);
+    const outcome = try output.writeAt(ctx.io, ctx.arena, dir, built.files, map_text, options.force, options.map_file);
 
     if (outcome.bad_map) |problem| {
-        try ctx.err.print("{s}: {s}; delete it, or tangle with --force\n", .{ output.map_path, problem });
+        try ctx.err.print("{s}: {s}; delete it, or tangle with --force\n", .{ options.map_file, problem });
         return 1;
     }
     for (outcome.conflicts) |path| {
@@ -269,8 +438,11 @@ fn tangleCommand(ctx: Context, args: []const []const u8) !u8 {
 }
 
 fn checkCommand(ctx: Context, args: []const []const u8) !u8 {
-    const options = (try parseOptions(ctx, args, .{})) orelse return 2;
-    if (!try documentsOk(ctx, options.positional)) return 2;
+    const options = (try parseOptions(ctx, args, .{ .books = true })) orelse return 2;
+    return forBooks(ctx, options, checkWith);
+}
+
+fn checkWith(ctx: Context, options: Options) !u8 {
     const built = (try build(ctx, options.positional)) orelse return 1;
 
     var dir = Io.Dir.cwd().openDir(ctx.io, options.out_dir, .{}) catch |e| {
@@ -280,7 +452,82 @@ fn checkCommand(ctx: Context, args: []const []const u8) !u8 {
     defer dir.close(ctx.io);
     const differences = try compare.compare(ctx.io, ctx.arena, dir, built.docs, built.files);
     for (differences) |difference| try difference.print(ctx.err);
-    return if (differences.len > 0) 1 else 0;
+    // Q8: every quote must be fresh.
+    var quoted: Quoted = .{};
+    var stale: usize = 0;
+    for (built.quotes) |q| {
+        if (try quoted.isFresh(ctx, q)) continue;
+        try ctx.err.print("{s}:{d}: quote of {s} is stale\n", .{ built.docs[q.doc].path, q.line, q.path });
+        stale += 1;
+    }
+    return if (differences.len > 0 or stale > 0) 1 else 0;
+}
+
+/// The quoted files, read once each, from the current directory (Q1).
+const Quoted = struct {
+    files: std.StringArrayHashMapUnmanaged(?File) = .empty,
+
+    const File = struct { text: []const u8, lines: []const []const u8 };
+
+    /// The file's lines, or null if it cannot be read.
+    fn lines(self: *Quoted, ctx: Context, path: []const u8) !?[]const []const u8 {
+        if (self.files.get(path)) |known| return if (known) |file| file.lines else null;
+        const text = output.readOrNull(ctx.io, ctx.arena, Io.Dir.cwd(), path) catch null;
+        const file: ?File = if (text) |bytes| .{ .text = bytes, .lines = try scan.splitLines(ctx.arena, bytes) } else null;
+        try self.files.put(ctx.arena, path, file);
+        return if (file) |f| f.lines else null;
+    }
+
+    /// Every quoted file that could be read, for the check after untangle's edits.
+    fn texts(self: *Quoted, ctx: Context) ![]const untangle.FileText {
+        var list: std.ArrayList(untangle.FileText) = .empty;
+        for (self.files.keys(), self.files.values()) |path, file| {
+            if (file) |f| try list.append(ctx.arena, .{ .path = path, .text = f.text });
+        }
+        return list.items;
+    }
+
+    fn find(self: *Quoted, ctx: Context, q: types.Quote) !?quote.Found {
+        const file = (try self.lines(ctx, q.path)) orelse return null;
+        return quote.find(ctx.arena, q.lines, file);
+    }
+
+    fn isFresh(self: *Quoted, ctx: Context, q: types.Quote) !bool {
+        return (try self.find(ctx, q)) != null;
+    }
+};
+
+/// Q5, Q6: what untangle does to the quotes. A problem means nothing is written.
+const QuotePlan = struct {
+    edits: std.ArrayList(untangle.Edit) = .empty,
+    refreshed: std.ArrayList(types.Quote) = .empty,
+    problems: std.ArrayList(struct { quote: types.Quote, message: []const u8 }) = .empty,
+};
+
+fn planQuotes(ctx: Context, quoted: *Quoted, quotes: []const types.Quote) !QuotePlan {
+    var plan: QuotePlan = .{};
+    for (quotes) |q| {
+        const file = (try quoted.lines(ctx, q.path)) orelse {
+            try plan.problems.append(ctx.arena, .{ .quote = q, .message = "the file does not exist" });
+            continue;
+        };
+        switch (try quote.refresh(ctx.arena, q.lines, file)) {
+            .fresh => {},
+            .refreshed => |new| {
+                try plan.edits.appendSlice(ctx.arena, try quote.edits(ctx.arena, q, new));
+                try plan.refreshed.append(ctx.arena, q);
+            },
+            .problem => |message| try plan.problems.append(ctx.arena, .{ .quote = q, .message = message }),
+        }
+    }
+    return plan;
+}
+
+/// Whether any quote of the set is stale, so that sync has quotes to refresh (Q5).
+fn quotesStale(ctx: Context, quotes: []const types.Quote) !bool {
+    var quoted: Quoted = .{};
+    for (quotes) |q| if (!try quoted.isFresh(ctx, q)) return true;
+    return false;
 }
 
 fn whereCommand(ctx: Context, args: []const []const u8) !u8 {
@@ -309,6 +556,25 @@ fn whereCommand(ctx: Context, args: []const []const u8) !u8 {
         return 2;
     };
     const path = target[0..colon];
+
+    // K6: with a shelf and no document, every book's map is looked in.
+    if (options.positional.len == 1) {
+        if (try readShelf(ctx)) |books| {
+            if (!books.ok) return 1;
+            switch (lineInBooks(try bookMaps(ctx, options, books.books), path, line)) {
+                .at => |at| {
+                    try ctx.out.print("{s}: {s}:{d} ({s})\n", .{ at.book, at.doc, at.line, at.excerpt });
+                    return 0;
+                },
+                .no_line => {
+                    try ctx.err.print("{s}:{d}: no such line\n", .{ path, line });
+                    return 1;
+                },
+                // Not a book's file: the map of `DIR`, as without a shelf.
+                .none => {},
+            }
+        }
+    }
 
     var dir = Io.Dir.cwd().openDir(ctx.io, map_dir_path, .{}) catch |e| {
         try ctx.err.print("{s}: {s}\n", .{ map_dir_path, @errorName(e) });
@@ -342,8 +608,11 @@ fn lines(n: u32) []const u8 {
 }
 
 fn untangleCommand(ctx: Context, args: []const []const u8) !u8 {
-    const options = (try parseOptions(ctx, args, .{ .force = true, .files = true })) orelse return 2;
-    if (!try documentsOk(ctx, options.positional)) return 2;
+    const options = (try parseOptions(ctx, args, .{ .force = true, .files = true, .books = true })) orelse return 2;
+    return forBooks(ctx, options, untangleWith);
+}
+
+fn untangleWith(ctx: Context, options: Options) !u8 {
     const built = (try build(ctx, options.positional)) orelse return 1;
 
     var dir = Io.Dir.cwd().openDir(ctx.io, options.out_dir, .{}) catch |e| {
@@ -359,15 +628,16 @@ fn untangleCommand(ctx: Context, args: []const []const u8) !u8 {
     defer map_dir.close(ctx.io);
 
     // U1, U7: the documents must not have changed since tangle wrote the files.
-    const map_text = try output.readOrNull(ctx.io, ctx.arena, map_dir, output.map_path);
+    const map_text = try output.readOrNull(ctx.io, ctx.arena, map_dir, options.map_file);
     const previous: ?map.Map = if (map_text) |text| map.read(ctx.arena, text) catch {
-        try ctx.err.print("the map ({s}) cannot be read; tangle first, or untangle with --force\n", .{output.map_path});
+        try ctx.err.print("the map ({s}) cannot be read; tangle first, or untangle with --force\n", .{options.map_file});
         try next(ctx, "run litmus tangle, or litmus untangle --force if the documents did not change", .{});
         return 1;
     } else null;
     if (!options.force) {
-        if (previous == null) {
-            try ctx.err.print("there is no map ({s}), so it is not known whether the documents or the files changed; run litmus tangle, or untangle with --force\n", .{output.map_path});
+        // A set that tangles no file, such as one that only quotes, needs no map.
+        if (previous == null and built.files.len > 0) {
+            try ctx.err.print("there is no map ({s}), so it is not known whether the documents or the files changed; run litmus tangle, or untangle with --force\n", .{options.map_file});
             try next(ctx, "run litmus tangle, or litmus untangle --force if the documents did not change", .{});
             return 1;
         }
@@ -414,15 +684,35 @@ fn untangleCommand(ctx: Context, args: []const []const u8) !u8 {
         try next(ctx, "add the files above to a document by hand, or with litmus adopt, if they should have one", .{});
         return 1;
     }
-    if (plan.edits.items.len == 0) {
+    // Q5, Q6: the quotes follow their files, whether or not the tangled files changed.
+    var quoted: Quoted = .{};
+    const quotes = try planQuotes(ctx, &quoted, built.quotes);
+    for (quotes.problems.items) |p| {
+        try ctx.err.print("{s}:{d}: quote of {s}: {s}\n", .{ built.docs[p.quote.doc].path, p.quote.line, p.quote.path, p.message });
+    }
+    if (quotes.problems.items.len > 0) {
+        try next(ctx, "choose the lines of each quote above again, from its file, and put them in the quote by hand; then run untangle again; nothing was written", .{});
+        return 1;
+    }
+    if (plan.edits.items.len == 0 and quotes.edits.items.len == 0) {
         try ctx.out.writeAll("nothing to untangle\n");
-        if (try refreshMap(ctx, built, map_dir, map_text)) try ctx.out.writeAll("updated the map\n");
+        if (try refreshMap(ctx, built, map_dir, options.map_file, map_text)) try ctx.out.writeAll("updated the map\n");
         try next(ctx, "nothing", .{});
         return 0;
     }
 
     // U9: only edits that tangle back to the files are written.
-    const edited = try untangle.applyEdits(ctx.arena, built.docs, plan.edits.items);
+    const all_edits = try std.mem.concat(ctx.arena, untangle.Edit, &.{ plan.edits.items, quotes.edits.items });
+    const edited = try untangle.applyEdits(ctx.arena, built.docs, all_edits);
+    // Q6: the quotes must read back as they were written. This comes first, since a quoted
+    // line that ends its block breaks the whole document.
+    if (quotes.edits.items.len > 0) {
+        if (try quote.verify(ctx.arena, edited, options.positional, try quoted.texts(ctx))) |message| {
+            try ctx.err.print("Q6: {s}; no document was written\n", .{message});
+            try next(ctx, "a line of a quoted file probably reads as the end of its quote's block; give that quote a longer delimiter, then run untangle again", .{});
+            return 1;
+        }
+    }
     if (try untangle.verify(ctx.arena, edited, options.positional, on_disk.items)) |message| {
         try ctx.err.print("U9: {s}; no document was written\n", .{message});
         try next(ctx, "look at the line above: a changed line probably reads as a block delimiter or an excerpt command; change it in the tangled file and run untangle again", .{});
@@ -441,9 +731,9 @@ fn untangleCommand(ctx: Context, args: []const []const u8) !u8 {
     const new_map = try map.render(ctx.arena, after.docs, after.files);
     if (built.companion) {
         // R2: a companion writes its map, and nothing under DIR.
-        try output.writeAtomic(ctx.io, map_dir, output.map_path, new_map, false);
+        try output.writeAtomic(ctx.io, map_dir, options.map_file, new_map, false);
     } else {
-        const outcome = try output.write(ctx.io, ctx.arena, dir, after.files, new_map, options.force);
+        const outcome = try output.writeAt(ctx.io, ctx.arena, dir, after.files, new_map, options.force, options.map_file);
         if (outcome.conflicts.len > 0 or outcome.bad_map != null) {
             try ctx.err.writeAll("litmus: the map could not be updated\n");
             return 1;
@@ -451,10 +741,14 @@ fn untangleCommand(ctx: Context, args: []const []const u8) !u8 {
     }
 
     // The report: what was done, and what is left for the writer.
-    const sorted = try untangle.sortedEdits(ctx.arena, plan.edits.items);
-    try ctx.out.print("changed {d} {s}, removed {d} {s}, added {d} {s}, in {d} {s}\n", .{
-        plan.changed, lines(plan.changed), plan.removed, lines(plan.removed), plan.added, lines(plan.added), touched, if (touched == 1) "document" else "documents",
-    });
+    const sorted = try untangle.sortedEdits(ctx.arena, all_edits);
+    if (plan.edits.items.len > 0) {
+        try ctx.out.print("changed {d} {s}, removed {d} {s}, added {d} {s}, in {d} {s}\n", .{
+            plan.changed, lines(plan.changed), plan.removed, lines(plan.removed), plan.added, lines(plan.added), touched, if (touched == 1) "document" else "documents",
+        });
+    }
+    const refreshed = quotes.refreshed.items.len;
+    if (refreshed > 0) try ctx.out.print("refreshed {d} {s}\n", .{ refreshed, if (refreshed == 1) "quote" else "quotes" });
     for (plan.growth.items) |g| {
         const label = g.block.label;
         try ctx.out.print("needs prose: {s}:{d} ({s} of {s}) grew by {d} {s}\n", .{
@@ -476,16 +770,28 @@ fn untangleCommand(ctx: Context, args: []const []const u8) !u8 {
             .block_end => try ctx.out.print("placed at a boundary: {s}:{d} went to the end of the block at {s}:{d}\n", .{ p.file, p.line, doc, untangle.shifted(sorted, p.doc, p.block.label.line) }),
         }
     }
+    // Q7: the prose around a changed quote may no longer be true.
+    for (quotes.refreshed.items) |q| {
+        try ctx.out.print("needs prose: {s}:{d} (quote of {s}) changed\n", .{ built.docs[q.doc].path, untangle.shifted(sorted, q.doc, q.line), q.path });
+    }
     // N1: the prose is the writer's work, in the style of the document it goes in.
-    const grown = plan.growth.items.len;
+    const grown = plan.growth.items.len + refreshed;
+    const first_doc = if (plan.growth.items.len > 0) plan.growth.items[0].block.label.doc else if (refreshed > 0) quotes.refreshed.items[0].doc else 0;
     if (grown == 0) {
         try next(ctx, "run litmus check", .{});
-    } else if (built.docs[plan.growth.items[0].block.label.doc].style) |style| {
-        try next(ctx, "write prose for the {d} {s} listed above, following the style in {s}, then run litmus check", .{ grown, if (grown == 1) "block" else "blocks", style });
+    } else if (built.docs[first_doc].style) |style| {
+        try next(ctx, "write prose for the {d} {s} listed above, following the style in {s}, then run litmus check", .{ grown, needsProse(plan.growth.items.len, refreshed), style });
     } else {
-        try next(ctx, "write prose for the {d} {s} listed above, then run litmus check", .{ grown, if (grown == 1) "block" else "blocks" });
+        try next(ctx, "write prose for the {d} {s} listed above, then run litmus check", .{ grown, needsProse(plan.growth.items.len, refreshed) });
     }
     return 0;
+}
+
+/// What the `needs prose` lines name: blocks, quotes, or both.
+fn needsProse(blocks: usize, quotes: usize) []const u8 {
+    if (quotes == 0) return if (blocks == 1) "block" else "blocks";
+    if (blocks == 0) return if (quotes == 1) "quote" else "quotes";
+    return "blocks and quotes";
 }
 
 const SyncResult = struct {
@@ -494,13 +800,13 @@ const SyncResult = struct {
     watched: []const []const u8 = &.{},
 };
 
-/// One run of sync (U7). `args` are the arguments of the command, which tangle and untangle read again.
-fn syncOnce(ctx: Context, options: Options, args: []const []const u8) !SyncResult {
+/// One run of sync (U7), which runs tangle or untangle with the same options.
+fn syncOnce(ctx: Context, options: Options) !SyncResult {
     var found: []const types.Document = &.{};
     const built = (try buildInto(ctx, options.positional, &found)) orelse {
-        return .{ .code = 1, .watched = try watchedPaths(ctx, options, found, &.{}) };
+        return .{ .code = 1, .watched = try watchedPaths(ctx, options, found, &.{}, &.{}) };
     };
-    const watched = try watchedPaths(ctx, options, built.docs, built.files);
+    const watched = try watchedPaths(ctx, options, built.docs, built.files, built.quotes);
 
     var dir = Io.Dir.cwd().openDir(ctx.io, options.out_dir, .{}) catch |e| {
         try ctx.err.print("{s}: {s}\n", .{ options.out_dir, @errorName(e) });
@@ -512,7 +818,7 @@ fn syncOnce(ctx: Context, options: Options, args: []const []const u8) !SyncResul
         return .{ .code = 1, .watched = watched };
     };
     defer map_dir.close(ctx.io);
-    const map_text = try output.readOrNull(ctx.io, ctx.arena, map_dir, output.map_path);
+    const map_text = try output.readOrNull(ctx.io, ctx.arena, map_dir, options.map_file);
     const previous: ?map.Map = if (map_text) |text| map.read(ctx.arena, text) catch null else null;
 
     const states = try ctx.arena.alloc(sync.FileState, built.files.len);
@@ -524,14 +830,19 @@ fn syncOnce(ctx: Context, options: Options, args: []const []const u8) !SyncResul
     }
     switch (sync.direction(states)) {
         .in_sync => {
+            // Q5: the files are in sync, and the quotes may still have to follow theirs.
+            if (try quotesStale(ctx, built.quotes)) {
+                try ctx.out.writeAll("in sync, and quotes are stale: untangling\n");
+                return .{ .code = try untangleWith(ctx, options), .watched = watched };
+            }
             try ctx.out.writeAll("in sync\n");
-            if (try refreshMap(ctx, built, map_dir, map_text)) try ctx.out.writeAll("updated the map\n");
+            if (try refreshMap(ctx, built, map_dir, options.map_file, map_text)) try ctx.out.writeAll("updated the map\n");
             try next(ctx, "nothing", .{});
             return .{ .code = 0, .watched = watched };
         },
         .untangle => {
             try ctx.out.writeAll("the files changed: untangling\n");
-            return .{ .code = try untangleCommand(ctx, args), .watched = watched };
+            return .{ .code = try untangleWith(ctx, options), .watched = watched };
         },
         .tangle => {
             if (built.companion) {
@@ -543,7 +854,12 @@ fn syncOnce(ctx: Context, options: Options, args: []const []const u8) !SyncResul
                 return .{ .code = 1, .watched = watched };
             }
             try ctx.out.writeAll("the documents changed: tangling\n");
-            const code = try tangleCommand(ctx, args);
+            const code = try tangleWith(ctx, options);
+            // Q5: then the quotes, which tangle never reads.
+            if (code == 0 and try quotesStale(ctx, built.quotes)) {
+                try ctx.out.writeAll("quotes are stale: untangling\n");
+                return .{ .code = try untangleWith(ctx, options), .watched = watched };
+            }
             if (code == 0) try next(ctx, "nothing; the files follow the documents", .{});
             return .{ .code = code, .watched = watched };
         },
@@ -568,9 +884,47 @@ fn syncOnce(ctx: Context, options: Options, args: []const []const u8) !SyncResul
 }
 
 fn syncCommand(ctx: Context, args: []const []const u8) !u8 {
-    const options = (try parseOptions(ctx, args, .{})) orelse return 2;
-    if (!try documentsOk(ctx, options.positional)) return 2;
-    return (try syncOnce(ctx, options, args)).code;
+    const options = (try parseOptions(ctx, args, .{ .books = true })) orelse return 2;
+    return forBooks(ctx, options, syncWith);
+}
+
+fn syncWith(ctx: Context, options: Options) !u8 {
+    return (try syncOnce(ctx, options)).code;
+}
+
+/// K7: one run of sync for watch, over the books of the shelf or over the documents named.
+/// The files to watch are those of every book, and the shelf itself.
+fn syncAll(ctx: Context, options: Options) !SyncResult {
+    const books = (try readShelf(ctx)) orelse return syncOnce(ctx, options);
+    if (!books.ok) return .{ .code = 1, .watched = &.{shelf.file_name} };
+    const picked = (try pickBooks(ctx, books.books, options)) orelse return .{ .code = 2, .watched = &.{shelf.file_name} };
+    if (picked.len == 0) return syncOnce(ctx, options);
+    var watched: std.ArrayList([]const u8) = .empty;
+    try watched.append(ctx.arena, shelf.file_name);
+    if (!try booksAgree(ctx, books.books)) {
+        for (books.books) |book| try watched.append(ctx.arena, book.path);
+        return .{ .code = 1, .watched = watched.items };
+    }
+    var worst: u8 = 0;
+    for (picked) |book| {
+        if (picked.len > 1) try ctx.out.print("book {s}\n", .{book.id});
+        var o = try forBook(ctx, options, book);
+        o.whole_shelf = options.positional.len == 0 and options.books.len == 0;
+        try ctx.out.flush();
+        const result = try syncOnce(ctx, o);
+        try ctx.out.flush();
+        try ctx.err.flush();
+        worst = @max(worst, result.code);
+        // A file one book tangles may be one another book quotes. Each path is watched
+        // once, or it would look changed on every look.
+        for (result.watched) |path| {
+            const known = for (watched.items) |w| {
+                if (std.mem.eql(u8, w, path)) break true;
+            } else false;
+            if (!known) try watched.append(ctx.arena, path);
+        }
+    }
+    return .{ .code = worst, .watched = watched.items };
 }
 
 /// What watch remembers between looks: the files it watches and what it saw of them. It
@@ -599,24 +953,13 @@ fn seconds(io: Io, since: Io.Timestamp) f64 {
 }
 
 fn watchCommand(ctx: Context, args: []const []const u8) !u8 {
-    const options = (try parseOptions(ctx, args, .{ .interval = true, .live = true })) orelse return 2;
-    if (!try documentsOk(ctx, options.positional)) return 2;
+    const options = (try parseOptions(ctx, args, .{ .interval = true, .live = true, .books = true })) orelse return 2;
+    // K7: with a shelf, watch may be given no documents.
+    const has_shelf = if (Io.Dir.cwd().statFile(ctx.io, shelf.file_name, .{})) |_| true else |_| false;
+    if (!has_shelf and !try documentsOk(ctx, options.positional)) return 2;
     if (options.live == null and options.weave != null) {
         try ctx.err.writeAll("litmus: --weave is for --live\n");
         return 2;
-    }
-    // Tangle and untangle read the arguments again, and do not know watch's own options.
-    const own = [_][]const u8{ "--interval", "--live", "--port", "--weave" };
-    var inner: std.ArrayList([]const u8) = .empty;
-    var skip = false;
-    for (args) |arg| {
-        if (skip) {
-            skip = false;
-        } else if (for (own) |o| {
-            if (std.mem.eql(u8, arg, o)) break true;
-        } else false) {
-            skip = true;
-        } else try inner.append(ctx.arena, arg);
     }
     const server = if (options.live) |pages| (try startLive(ctx, options, pages)) orelse return 1 else null;
     const started = Io.Timestamp.now(ctx.io, .awake);
@@ -634,7 +977,7 @@ fn watchCommand(ctx: Context, args: []const []const u8) !u8 {
             var run_ctx = ctx;
             run_ctx.arena = run_arena.allocator();
             try ctx.out.print("[{d:.1}s] {s}\n", .{ seconds(ctx.io, started), reason });
-            const result = syncOnce(run_ctx, options, inner.items) catch |e| blk: {
+            const result = syncAll(run_ctx, options) catch |e| blk: {
                 try ctx.err.print("litmus: {s}\n", .{@errorName(e)});
                 break :blk SyncResult{ .code = 1 };
             };
@@ -676,17 +1019,31 @@ fn watchCommand(ctx: Context, args: []const []const u8) !u8 {
 /// E1: starts serving the pages beside watch's loop. Prints the problem and returns null if it
 /// cannot.
 fn startLive(ctx: Context, options: Options, pages: []const u8) !?*live.State {
-    // The map is where the set keeps it (R2).
-    var diags = types.Diagnostics.init(ctx.arena);
-    var fs: DiskFs = .{ .io = ctx.io };
-    const set = try docset.load(ctx.arena, &fs, options.positional, &diags);
+    // The maps are where the set keeps its own (R2), or where the books keep theirs (K4).
+    var maps: std.ArrayList(live.MapAt) = .empty;
+    var targets: []const Options = &.{options};
+    if (options.positional.len == 0 or options.books.len > 0) {
+        if (try readShelf(ctx)) |books| {
+            if (try pickBooks(ctx, books.books, options)) |picked| {
+                const list = try ctx.arena.alloc(Options, picked.len);
+                for (picked, list) |book, *o| o.* = try forBook(ctx, options, book);
+                targets = list;
+            }
+        }
+    }
+    for (targets) |target| {
+        var diags = types.Diagnostics.init(ctx.arena);
+        var fs: DiskFs = .{ .io = ctx.io };
+        const set = try docset.load(ctx.arena, &fs, target.positional, &diags);
+        try maps.append(ctx.arena, .{ .dir = mapDirPath(target, set.companion), .file = target.map_file });
+    }
     const state = try ctx.arena.create(live.State);
     state.* = .{
         .io = ctx.io,
         .port = options.port,
         .pages = pages,
         .out_dir = options.out_dir,
-        .map_dir = mapDirPath(options, set.companion),
+        .maps = maps.items,
         .open_template = if (ctx.environ) |env| env.get("LITMUS_OPEN") else null,
     };
     const server = try ctx.arena.create(Io.net.Server);
@@ -737,13 +1094,20 @@ fn selectionCommand(ctx: Context, args: []const []const u8) !u8 {
     return 0;
 }
 
-/// W2: the documents of the set and the tangled files, as paths from the current directory.
-fn watchedPaths(ctx: Context, options: Options, docs: []const types.Document, files: []const tangle.Tangled) ![]const []const u8 {
+/// W2: the documents of the set, the tangled files and the quoted files, as paths from the
+/// current directory.
+fn watchedPaths(ctx: Context, options: Options, docs: []const types.Document, files: []const tangle.Tangled, quotes: []const types.Quote) ![]const []const u8 {
     var paths: std.ArrayList([]const u8) = .empty;
     for (docs) |doc| try paths.append(ctx.arena, doc.path);
     for (files) |file| {
         const path = if (std.mem.eql(u8, options.out_dir, ".")) file.path else try std.fs.path.join(ctx.arena, &.{ options.out_dir, file.path });
         try paths.append(ctx.arena, path);
+    }
+    for (quotes) |q| {
+        const known = for (paths.items) |path| {
+            if (std.mem.eql(u8, path, q.path)) break true;
+        } else false;
+        if (!known) try paths.append(ctx.arena, q.path);
     }
     return paths.items;
 }
@@ -898,8 +1262,11 @@ fn adoptCommand(ctx: Context, args: []const []const u8) !u8 {
 
 /// L10: the style file of each document of the set.
 fn styleCommand(ctx: Context, args: []const []const u8) !u8 {
-    const options = (try parseOptions(ctx, args, .{})) orelse return 2;
-    if (!try documentsOk(ctx, options.positional)) return 2;
+    const options = (try parseOptions(ctx, args, .{ .books = true })) orelse return 2;
+    return forBooks(ctx, options, styleWith);
+}
+
+fn styleWith(ctx: Context, options: Options) !u8 {
     var diags = types.Diagnostics.init(ctx.arena);
     var fs: DiskFs = .{ .io = ctx.io };
     const set = try docset.load(ctx.arena, &fs, options.positional, &diags);
@@ -911,8 +1278,11 @@ fn styleCommand(ctx: Context, args: []const []const u8) !u8 {
 
 /// B1, B2: one line per labeled block, for a writer who has not read the documents.
 fn blocksCommand(ctx: Context, args: []const []const u8) !u8 {
-    const options = (try parseOptions(ctx, args, .{ .changed = true })) orelse return 2;
-    if (!try documentsOk(ctx, options.positional)) return 2;
+    const options = (try parseOptions(ctx, args, .{ .changed = true, .books = true })) orelse return 2;
+    return forBooks(ctx, options, blocksWith);
+}
+
+fn blocksWith(ctx: Context, options: Options) !u8 {
     var diags = types.Diagnostics.init(ctx.arena);
     var fs: DiskFs = .{ .io = ctx.io };
     const set = try docset.load(ctx.arena, &fs, options.positional, &diags);
@@ -920,7 +1290,17 @@ fn blocksCommand(ctx: Context, args: []const []const u8) !u8 {
         try printDiagnostics(ctx, &diags, set.docs);
         return 1;
     }
-    for (set.blocks) |block| {
+    for (set.listed) |item| {
+        const block = switch (item) {
+            .block => |b| set.blocks[b],
+            .quote => |q| {
+                // B1: a quote, under its path from the current directory.
+                if (options.changed) continue;
+                const quoted = set.quotes[q];
+                try ctx.out.print("{s}:{d}  {s}  (quote)  {d} {s}\n", .{ set.docs[quoted.doc].path, quoted.line, quoted.path, quoted.lines.len, if (quoted.lines.len == 1) "line" else "lines" });
+                continue;
+            },
+        };
         const doc = set.docs[block.label.doc];
         const m = marks.blockMarks(doc, block);
         if (options.changed and m.changed == null and m.removed == null) continue;
@@ -928,6 +1308,96 @@ fn blocksCommand(ctx: Context, args: []const []const u8) !u8 {
         if (m.changed) |c| try ctx.out.print("  changed {s}", .{c});
         if (m.removed) |r| try ctx.out.print("  removed {s}", .{r});
         try ctx.out.writeAll("\n");
+    }
+    return 0;
+}
+
+/// The books of the shelf, without printing its problems, which the command that reads it
+/// first has printed. Null without a shelf, or with one that has problems.
+fn readShelfQuietly(ctx: Context) !?[]const shelf.Book {
+    const text = (output.readOrNull(ctx.io, ctx.arena, Io.Dir.cwd(), shelf.file_name) catch null) orelse return null;
+    const parsed = try shelf.parse(ctx.arena, text);
+    if (parsed.problems.len > 0) return null;
+    return parsed.books;
+}
+
+/// A path from the current directory as a path from `DIR`, as maps have it, or null when it
+/// is not under `DIR`.
+fn fromDir(dir: []const u8, path: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, dir, ".") or dir.len == 0) return path;
+    const d = std.mem.trimEnd(u8, dir, "/");
+    if (path.len > d.len and std.mem.startsWith(u8, path, d) and path[d.len] == '/') return path[d.len + 1 ..];
+    return null;
+}
+
+/// A book's map, if it has one that can be read.
+const BookMap = struct { id: []const u8, map: ?map.Map };
+
+/// K4: the map of each book, from where the book keeps it.
+fn bookMaps(ctx: Context, options: Options, books: []const shelf.Book) ![]const BookMap {
+    const maps = try ctx.arena.alloc(BookMap, books.len);
+    for (books, maps) |book, *bm| {
+        bm.* = .{ .id = book.id, .map = null };
+        const o = try forBook(ctx, options, book);
+        var diags = types.Diagnostics.init(ctx.arena);
+        var fs: DiskFs = .{ .io = ctx.io };
+        const set = try docset.load(ctx.arena, &fs, o.positional, &diags);
+        var dir = Io.Dir.cwd().openDir(ctx.io, mapDirPath(o, set.companion), .{}) catch continue;
+        defer dir.close(ctx.io);
+        const text = (output.readOrNull(ctx.io, ctx.arena, dir, o.map_file) catch null) orelse continue;
+        bm.map = map.read(ctx.arena, text) catch null;
+    }
+    return maps;
+}
+
+/// Where a line of a tangled file came from, and in which book.
+const BookLine = struct { book: []const u8, doc: []const u8, line: u32, excerpt: []const u8 };
+const InBooks = union(enum) { none, no_line, at: BookLine };
+
+/// K6, Q9: looks for the line in the books' maps. The books tangle different files (C15),
+/// so at most one has the file. `path` is from `DIR`, as the maps have it.
+fn lineInBooks(maps: []const BookMap, path: []const u8, line: u32) InBooks {
+    for (maps) |bm| {
+        const m = bm.map orelse continue;
+        const file = m.find(path) orelse continue;
+        const at = map.findRun(file.runs, line) orelse return .no_line;
+        const run = file.runs[at];
+        const excerpt = if (std.mem.eql(u8, run.excerpt, ":file:")) "file root" else run.excerpt;
+        return .{ .at = .{ .book = bm.id, .doc = run.doc, .line = run.doc_line + (line - run.line), .excerpt = excerpt } };
+    }
+    return .none;
+}
+
+/// Q9: each quote, where it starts in its file, and whether it is fresh.
+fn quotesCommand(ctx: Context, args: []const []const u8) !u8 {
+    const options = (try parseOptions(ctx, args, .{ .books = true })) orelse return 2;
+    return forBooks(ctx, options, quotesWith);
+}
+
+fn quotesWith(ctx: Context, options: Options) !u8 {
+    var diags = types.Diagnostics.init(ctx.arena);
+    var fs: DiskFs = .{ .io = ctx.io };
+    const set = try docset.load(ctx.arena, &fs, options.positional, &diags);
+    if (diags.list.items.len > 0) {
+        try printDiagnostics(ctx, &diags, set.docs);
+        return 1;
+    }
+    // Q9: in a shelf, a fresh quote names the book its first line comes from.
+    const maps: []const BookMap = if (try readShelfQuietly(ctx)) |books| try bookMaps(ctx, options, books) else &.{};
+    var quoted: Quoted = .{};
+    for (set.quotes) |q| {
+        const doc = set.docs[q.doc].path;
+        if (try quoted.find(ctx, q)) |found| {
+            const start = found.starts[0] + 1;
+            try ctx.out.print("{s}:{d}  {s}:{d}  fresh", .{ doc, q.line, q.path, start });
+            if (fromDir(options.out_dir, q.path)) |in_dir| switch (lineInBooks(maps, in_dir, start)) {
+                .at => |at| try ctx.out.print("  from {s} {s}:{d} ({s})", .{ at.book, at.doc, at.line, at.excerpt }),
+                .no_line, .none => {},
+            };
+            try ctx.out.writeAll("\n");
+        } else {
+            try ctx.out.print("{s}:{d}  {s}:-  stale\n", .{ doc, q.line, q.path });
+        }
     }
     return 0;
 }
@@ -1017,7 +1487,9 @@ fn setupCommand(ctx: Context, env: *const std.process.Environ.Map, args: []const
 
 fn initCommand(ctx: Context, exe: []const u8, args: []const []const u8) !u8 {
     const options = (try parseOptions(ctx, args, .{})) orelse return 2;
-    if (!try documentsOk(ctx, options.positional)) return 2;
+    // I1: in a project with a shelf, init is run without documents.
+    const has_shelf = if (Io.Dir.cwd().statFile(ctx.io, shelf.file_name, .{})) |_| true else |_| false;
+    if (!(has_shelf and options.positional.len == 0) and !try documentsOk(ctx, options.positional)) return 2;
     return init_command.run(ctx.io, ctx.arena, .{ .exe = exe, .dir = options.out_dir, .documents = options.positional }, ctx.out, ctx.err);
 }
 
@@ -1054,6 +1526,8 @@ pub fn main(init: std.process.Init) !u8 {
         if (std.mem.eql(u8, command, "selection")) break :run selectionCommand(ctx, rest);
         if (std.mem.eql(u8, command, "adopt")) break :run adoptCommand(ctx, rest);
         if (std.mem.eql(u8, command, "blocks")) break :run blocksCommand(ctx, rest);
+        if (std.mem.eql(u8, command, "quotes")) break :run quotesCommand(ctx, rest);
+        if (std.mem.eql(u8, command, "shelf")) break :run shelfCommand(ctx, rest);
         if (std.mem.eql(u8, command, "assemble")) break :run assembleCommand(ctx, rest);
         if (std.mem.eql(u8, command, "setup")) break :run setupCommand(ctx, init.environ_map, rest);
         if (std.mem.eql(u8, command, "guide")) {

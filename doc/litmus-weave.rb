@@ -11,6 +11,9 @@
 # - With the attribute `litmus-split`, each chapter gets a page of its own.
 # - Lines a diff changed are highlighted, and their sections marked in the table of contents (V3).
 # - Scripts on the page can light lines of a labeled listing: LitmusLines.light (V5).
+# - A quote (`… :quote: path`) is labeled with its path, and its elisions are set apart (V7).
+#   In a shelf, its label says which book its code comes from, with a link there.
+# - In a shelf, `book:ID[text]` links to a book, and `litmus-shelf::[]` lists the books (V8).
 
 require 'asciidoctor'
 require 'asciidoctor/extensions'
@@ -20,7 +23,79 @@ require 'pathname'
 
 module LitmusWeave
   ELLIPSIS = "…"
-  Label = Struct.new(:name, :file, :executable, :id, :listing)
+  Label = Struct.new(:name, :file, :executable, :id, :listing, :quote, :at)
+  Book = Struct.new(:id, :doc, :title)
+
+  # The Litmus command, for `litmus shelf` and `litmus quotes`.
+  def self.litmus
+    cmd = ENV['LITMUS']
+    cmd && !cmd.empty? ? cmd : 'litmus'
+  end
+
+  # K8: the books of the shelf in the current directory, from `litmus shelf`, or nil without one.
+  def self.shelf
+    return @shelf if defined?(@shelf)
+    @shelf = nil
+    return nil unless File.exist?('litmus.shelf')
+    out = IO.popen([litmus, 'shelf'], err: File::NULL, &:read) rescue nil
+    return nil unless out && $?.success?
+    @shelf = out.lines.map { |line| Book.new(*line.chomp.split('  ', 3)) }
+  end
+
+  # A path as a path from the current directory, where the shelf is.
+  def self.rel(path)
+    Pathname.new(File.expand_path(path)).relative_path_from(Pathname.pwd).to_s
+  rescue ArgumentError
+    path
+  end
+
+  # The book whose main document `doc` is, or nil.
+  def self.book_of(doc)
+    file = doc.attr('docfile')
+    shelf && file && shelf.find { |b| b.doc == rel(file) }
+  end
+
+  # V8: the link to book `id`, or to an anchor in its pages. A book's pages are in the folder
+  # `ID` beside the shelf page, so from a book's page the way goes up first. Nil when there is
+  # no such book.
+  def self.book_href(doc, id, anchor = nil)
+    book = shelf && shelf.find { |b| b.id == id }
+    return nil unless book
+    own = book_of(doc)
+    return "##{anchor}" if anchor && own && own.id == id
+    page = File.basename(book.doc, '.*') + '.html'
+    href = own && own.id == id ? page : "#{own ? '../' : ''}#{id}/#{page}"
+    anchor ? "#{href}##{anchor}" : href
+  end
+
+  # The anchor every labeled block has in a shelf: its document and the line of its label, so
+  # that another book can link to it from what `litmus quotes` says (V7).
+  def self.source_id(path, line)
+    "lm-src-#{path.gsub(/[^A-Za-z0-9]+/, '-')}-#{line}"
+  end
+
+  # Q9, V7: for each fresh quote of the document, by `DOC:LINE` of its label, the book and the
+  # document line its first line comes from.
+  def self.quote_sources(doc)
+    file = doc.attr('docfile')
+    return {} unless shelf && file
+    out = IO.popen([litmus, 'quotes', rel(file)], err: File::NULL, &:read) rescue nil
+    return {} unless out
+    out.lines.each_with_object({}) do |line, result|
+      m = line.chomp.match(/\A(\S+:\d+)  \S+  fresh  from (\S+) (\S+):(\d+) \((.*)\)\z/)
+      result[m[1]] = { book: m[2], doc: m[3], line: m[4].to_i } if m
+    end
+  end
+
+  # The line of the label of the block that holds `line` of the document, or nil.
+  def self.label_line(path, line)
+    lines = File.readlines(path, chomp: true) rescue (return nil)
+    i = line - 1
+    i -= 1 while i > 0 && lines[i] !~ /\A(-{4,}|`{3,}|~{3,})\s*\z/
+    i -= 1
+    i -= 1 while i >= 0 && lines[i] =~ /\A\[.*\]\s*\z/
+    i >= 0 && lines[i].start_with?("#{ELLIPSIS} ") ? i + 1 : nil
+  end
 
   # V6: the directory that live pages name documents from, or nil when the pages are not live.
   def self.live_root
@@ -31,7 +106,8 @@ module LitmusWeave
   # Line numbers are only kept while parsing when the document asks for them.
   class Lines < Asciidoctor::Extensions::Preprocessor
     def process(doc, reader)
-      doc.sourcemap = true if LitmusWeave.live_root
+      # In a shelf, labels need their lines too, for the anchors that quotes link to (V7).
+      doc.sourcemap = true if LitmusWeave.live_root || LitmusWeave.shelf
       reader
     end
   end
@@ -89,18 +165,21 @@ module LitmusWeave
 
       slugs = Hash.new(0)
       first_id = {}
-      labels.each do |_, label|
-        base = 'x-' + "#{label.file}/#{label.name}".gsub(/[^A-Za-z0-9]+/, '-')
+      labels.each do |para, label|
+        at = para.source_location
+        label.at = [LitmusWeave.rel(at.file), at.lineno] if at && at.file
+        base = (label.quote ? 'q-' : 'x-') + "#{label.file}/#{label.name}".gsub(/[^A-Za-z0-9]+/, '-')
         slugs[base] += 1
         label.id = slugs[base] == 1 ? base : "#{base}-#{slugs[base]}"
-        first_id[[label.file, label.name]] ||= label.id
+        first_id[[label.file, label.name]] ||= label.id unless label.quote
       end
+      sources = labels.any? { |_, label| label.quote } ? LitmusWeave.quote_sources(doc) : {}
 
       labels.each_with_index do |(para, label), n|
         label.listing.add_role("lm-#{n}")
         changed = label.listing.attr('litmus-changed')
         removed = label.listing.attr('litmus-removed')
-        @@listings[n] = { file: label.file, name: label.name, first_id: first_id, changed: changed, removed: removed }
+        @@listings[n] = { file: label.file, name: label.name, first_id: first_id, changed: changed, removed: removed, quote: label.quote }
         if changed || removed
           node = label.listing.parent
           while node && node.context != :document
@@ -110,7 +189,8 @@ module LitmusWeave
         end
         parent = para.parent
         index = parent.blocks.index(para)
-        parent.blocks[index] = Asciidoctor::Block.new(parent, :pass, source: label_html(label, first_id, changed, removed), content_model: :raw)
+        html = label.quote ? quote_html(doc, label, sources) : label_html(label, first_id, changed, removed)
+        parent.blocks[index] = Asciidoctor::Block.new(parent, :pass, source: html, content_model: :raw)
       end
       mark_sources(doc, labels) if LitmusWeave.live_root
       doc
@@ -148,6 +228,10 @@ module LitmusWeave
       line = node.lines[0]
       return nil unless line.start_with?("#{ELLIPSIS} ")
       text = line[2..]
+      # Q1: a quote's label is `… :quote: path`.
+      if (m = text.match(/\A\s*:quote:\s+(\S.*?)\s*\z/))
+        return Label.new(nil, m[1], false, nil, nil, true)
+      end
       at = text.index(/(?:\A|\s):file:(?:\s|\z)/)
       return nil unless at
       name = text[0...at].strip
@@ -168,7 +252,28 @@ module LitmusWeave
       count = LitmusWeave.lines_of(changed).size
       badges << %( <span class="lm-badge lm-badge-changed">changed #{count}</span>) if count > 0
       badges << %( <span class="lm-badge lm-badge-removed">removed #{CGI.escapeHTML(removed.to_s)}</span>) if removed
-      %(<div class="litmus-label" id="#{label.id}">#{ELLIPSIS} #{name}:file: <strong>#{CGI.escapeHTML(label.file)}</strong>#{exe}#{badges}#{back}</div>)
+      %(<div class="litmus-label" id="#{label.id}">#{source_anchor(label)}#{ELLIPSIS} #{name}:file: <strong>#{CGI.escapeHTML(label.file)}</strong>#{exe}#{badges}#{back}</div>)
+    end
+
+    def source_anchor(label)
+      return '' unless LitmusWeave.shelf && label.at
+      %(<a id="#{LitmusWeave.source_id(*label.at)}"></a>)
+    end
+
+    # V7: a quote's label names its path. In a shelf, a fresh quote of a file that a book
+    # tangles says which book, with a link to the block its first line comes from.
+    def quote_html(doc, label, sources)
+      from = ''
+      source = label.at && sources["#{label.at[0]}:#{label.at[1]}"]
+      if source
+        book = LitmusWeave.shelf.find { |b| b.id == source[:book] }
+        line = LitmusWeave.label_line(source[:doc], source[:line])
+        anchor = line && LitmusWeave.source_id(source[:doc], line)
+        href = LitmusWeave.book_href(doc, source[:book], anchor)
+        title = CGI.escapeHTML(book ? book.title : source[:book])
+        from = href ? %( <span class="lm-from">from <a href="#{CGI.escapeHTML(href)}">#{title}</a></span>) : %( <span class="lm-from">from #{title}</span>)
+      end
+      %(<div class="litmus-label lm-quote-label" id="#{label.id}">#{ELLIPSIS} :quote: <strong>#{CGI.escapeHTML(label.file)}</strong>#{from}</div>)
     end
   end
 
@@ -189,6 +294,9 @@ module LitmusWeave
       .lm-hl-changed { background: rgba(250, 204, 21, .22); box-shadow: inset 3px 0 0 #eab308; }
       .lm-hl-lit { background: rgba(59, 130, 246, .22); box-shadow: inset 3px 0 0 #2563eb; transition: top .2s; }
       .rouge .err { background: none !important; color: inherit !important; border: none !important; }
+      .lm-elision { color: #6b7280; background: #f3f4f6; border-radius: 3px; padding: 0 .35em; font-style: italic; }
+      .lm-from { margin-left: .6em; }
+      .lm-from a { color: #1d4ed8; }
       </style>
     CSS
 
@@ -285,6 +393,17 @@ module LitmusWeave
       output = output.gsub(pattern) do
         head, n, code, tail = $1, $2.to_i, $3, $4
         info = listings[n]
+        if info[:quote]
+          # V7: an elision is set apart from the code.
+          head = head.sub(/\A<div class="listingblock[^"]*"/) { |m| m + %( data-lm-quote="#{CGI.escapeHTML(info[:file])}") }
+          lines = code.split("\n", -1).map do |line|
+            plain = CGI.unescapeHTML(line.gsub(/<[^>]+>/, ''))
+            next line unless plain =~ /\A\s*#{ELLIPSIS}(?:\s|\z)/
+            lead = plain[/\A\s*/]
+            %(#{lead}<span class="lm-elision">#{CGI.escapeHTML(plain.strip)}</span>)
+          end
+          next head + lines.join("\n") + tail
+        end
         data = %( data-lm-file="#{CGI.escapeHTML(info[:file])}" data-lm-name="#{CGI.escapeHTML(info[:name] || '')}")
         data << %( data-lm-changed="#{CGI.escapeHTML(info[:changed])}") if info[:changed]
         head = head.sub(/\A<div class="listingblock[^"]*"/) { |m| m + data }
@@ -549,7 +668,7 @@ module LitmusWeave
           if (!m) return;
           var at = live.blocks[+m[1]];
           strong.classList.add('lm-open');
-          strong.title = 'Open the tangled file here';
+          strong.title = strong.closest('.lm-quote-label') ? 'Open the quoted file here' : 'Open the tangled file here';
           strong.addEventListener('click', function () {
             post('/litmus/open', { doc: live.paths[at[0]], line: at[1] }).then(function (r) { say(r.ok ? 'Opened ' + r.text : r.text); });
           });
@@ -682,6 +801,12 @@ module LitmusWeave
         end
         foot = foot.sub(/<div id="footnotes">\s*<hr>\s*<\/div>\n?/, '')
         html = top + page[:body] + %(<nav class="lm-pages">#{nav}</nav>\n) + foot
+        # V8: the main page sends a link from another book to the page that holds its anchor.
+        if i.zero?
+          away = owner.reject { |_, name| name == page[:name] }
+          redirect = %(<script>(function () { var p = #{JSON.generate(away).gsub('</', '<\\/')}; var h = decodeURIComponent(location.hash.slice(1)); if (h && p[h]) location.replace(p[h] + '#' + h); })();</script>\n)
+          html = html.sub('</head>', redirect + '</head>')
+        end
         # A link to an anchor on another page goes to that page.
         html = html.gsub(/href="#([^"]+)"/) do
           target = owner[$1]
@@ -693,7 +818,45 @@ module LitmusWeave
   end
 end
 
+module LitmusWeave
+  # V8: `book:ID[text]` links to book ID's main page, and `book:ID#ANCHOR[text]` to an anchor in
+  # its pages. Without text, the link says the book's title.
+  class BookLink < Asciidoctor::Extensions::InlineMacroProcessor
+    use_dsl
+    named :book
+    name_positional_attributes 'text'
+
+    def process(parent, target, attrs)
+      id, anchor = target.split('#', 2)
+      book = LitmusWeave.shelf && LitmusWeave.shelf.find { |b| b.id == id }
+      text = attrs['text'] || (book && book.title) || id
+      href = LitmusWeave.book_href(parent.document, id, anchor)
+      unless href
+        Asciidoctor::LoggerManager.logger.warn "book:#{target}: the shelf has no book #{id}"
+        return create_inline(parent, :quoted, text)
+      end
+      create_anchor(parent, text, type: :link, target: href)
+    end
+  end
+
+  # V8: `litmus-shelf::[]` lists the books of the shelf, each as a link to its main page.
+  class ShelfList < Asciidoctor::Extensions::BlockMacroProcessor
+    use_dsl
+    named :'litmus-shelf'
+
+    def process(parent, _target, _attrs)
+      items = (LitmusWeave.shelf || []).map do |b|
+        href = "#{b.id}/#{File.basename(b.doc, '.*')}.html"
+        %(<li><p><a href="#{CGI.escapeHTML(href)}">#{CGI.escapeHTML(b.title)}</a></p></li>)
+      end
+      create_pass_block(parent, %(<div class="ulist lm-shelf">\n<ul>\n#{items.join("\n")}\n</ul>\n</div>), {}, subs: nil)
+    end
+  end
+end
+
 Asciidoctor::Extensions.register do
+  inline_macro LitmusWeave::BookLink
+  block_macro LitmusWeave::ShelfList
   preprocessor LitmusWeave::Lines
   treeprocessor LitmusWeave::Tree
   postprocessor LitmusWeave::Post
